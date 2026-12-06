@@ -273,3 +273,50 @@ def test_time_punctuation_digit_normalization_and_missing_entity_recovery(
     )
     assert "#ORD-4052" in recovered
     assert "INV-2026-089" in recovered
+
+
+def test_nllb_prefers_local_cache_before_hub_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NLLBTranslator loads from local cache without network when available, and falls back on OSError."""
+    tok_calls: list[dict[str, object]] = []
+    mod_calls: list[dict[str, object]] = []
+
+    class _FakeModel(_DummyModel):
+        generation_config = None
+
+        def to(self, device: str) -> "_FakeModel":
+            return self
+
+        def eval(self) -> "_FakeModel":
+            return self
+
+    def fake_tok(name: str, **kwargs: object) -> _DummyTokenizer:
+        tok_calls.append({"name": name, **kwargs})
+        return _DummyTokenizer()
+
+    def fake_mod(name: str, **kwargs: object) -> _FakeModel:
+        mod_calls.append({"name": name, **kwargs})
+        return _FakeModel()
+
+    monkeypatch.setattr("core.translate.AutoTokenizer.from_pretrained", fake_tok)
+    monkeypatch.setattr("core.translate.AutoModelForSeq2SeqLM.from_pretrained", fake_mod)
+
+    NLLBTranslator(model_name="facebook/nllb-200-distilled-600M")
+    assert tok_calls == [{"name": "facebook/nllb-200-distilled-600M", "local_files_only": True}]
+    assert mod_calls[0]["local_files_only"] is True
+
+    # Simulate cache miss on first local_files_only attempt -> single fallback without local_files_only
+    tok_calls.clear()
+    mod_calls.clear()
+
+    def fake_tok_miss(name: str, **kwargs: object) -> _DummyTokenizer:
+        tok_calls.append({"name": name, **kwargs})
+        if kwargs.get("local_files_only"):
+            raise OSError("not in local cache")
+        return _DummyTokenizer()
+
+    monkeypatch.setattr("core.translate.AutoTokenizer.from_pretrained", fake_tok_miss)
+    NLLBTranslator(model_name="facebook/nllb-200-distilled-600M")
+    assert len(tok_calls) == 2
+    assert tok_calls[0].get("local_files_only") is True
+    assert "local_files_only" not in tok_calls[1]
+    assert "local_files_only" not in mod_calls[0]

@@ -93,11 +93,26 @@ class NLLBTranslator(BaseTranslator):
             self._model = model
         else:
             logger.info("Loading NLLB translation model %s on CPU...", self.model_name)
-            self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-            self._model = AutoModelForSeq2SeqLM.from_pretrained(
-                self.model_name,
-                dtype=torch.float32,
-            )
+            try:
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    self.model_name,
+                    local_files_only=True,
+                )
+                self._model = AutoModelForSeq2SeqLM.from_pretrained(
+                    self.model_name,
+                    dtype=torch.float32,
+                    local_files_only=True,
+                )
+            except (OSError, ValueError):
+                logger.info(
+                    "Local cache incomplete for %s; fetching from Hugging Face Hub.",
+                    self.model_name,
+                )
+                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+                self._model = AutoModelForSeq2SeqLM.from_pretrained(
+                    self.model_name,
+                    dtype=torch.float32,
+                )
             self._model.to("cpu")
             self._model.eval()
             if getattr(self._model, "generation_config", None) is not None:
