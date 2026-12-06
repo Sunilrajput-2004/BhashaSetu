@@ -1,0 +1,43 @@
+﻿# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets and local databases
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+.streamlit/secrets.toml
+
+# AI models and caches
+hf_cache/
+models/
+.cache/
+huggingface_cache/
+
+# Generated outputs
+demo_output/
+demo/final/*.mp4
+demo/final/*.webm
+demo/final/screenshots/
+
+# Logs and temporary files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+data/faq.txt
+
+demo/final/playwright_e2e_report.json

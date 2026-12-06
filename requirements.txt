@@ -1,0 +1,11 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+transformers==5.25.1
+sentencepiece==0.2.3
+protobuf==7.36.2
+lingua-language-detector==2.2.0
+streamlit==1.68.0
+pydantic==2.14.4
+httpx==0.29.0
+sacrebleu==2.6.0
+pytest==9.2.0

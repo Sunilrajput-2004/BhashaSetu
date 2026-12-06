@@ -1,0 +1,237 @@
+{
+  "metadata": {
+    "generated_at_utc": "2026-12-04T12:35:37+00:00",
+    "dataset": "C:\\Users\\aneka\\Desktop\\BhashaSetu\\data\\test_set.csv",
+    "total_rows": 40,
+    "intent_rows": 15,
+    "skip_llm": false,
+    "llm_model": "qwen2.5:3b"
+  },
+  "detection": {
+    "correct": 40,
+    "total": 40,
+    "accuracy": 1.0,
+    "per_language": {
+      "en": {
+        "correct": 6,
+        "total": 6,
+        "accuracy": 1.0
+      },
+      "hi": {
+        "correct": 14,
+        "total": 14,
+        "accuracy": 1.0
+      },
+      "mr": {
+        "correct": 20,
+        "total": 20,
+        "accuracy": 1.0
+      }
+    },
+    "by_script": {
+      "devanagari": {
+        "correct": 24,
+        "total": 24,
+        "accuracy": 1.0
+      },
+      "roman": {
+        "correct": 16,
+        "total": 16,
+        "accuracy": 1.0
+      },
+      "roman_indic_only": {
+        "correct": 10,
+        "total": 10,
+        "accuracy": 1.0
+      }
+    },
+    "confusion_matrix": {
+      "en": {
+        "en": 6,
+        "hi": 0,
+        "mr": 0
+      },
+      "hi": {
+        "en": 0,
+        "hi": 14,
+        "mr": 0
+      },
+      "mr": {
+        "en": 0,
+        "hi": 0,
+        "mr": 20
+      }
+    }
+  },
+  "translation": {
+    "count": 24,
+    "chrf": 54.59,
+    "bleu": 34.42,
+    "per_language": {
+      "mr": {
+        "count": 14,
+        "chrf": 53.34,
+        "bleu": 32.27
+      },
+      "hi": {
+        "count": 10,
+        "chrf": 56.3,
+        "bleu": 37.38
+      }
+    },
+    "worst_examples": [
+      {
+        "index": 30,
+        "true_lang": "hi",
+        "pred_lang": "hi",
+        "source_text": "हाँ, ठीक है।",
+        "ref_en": "Yes, okay.",
+        "pred_en": "Yes, all right.",
+        "chrf": 22.62,
+        "bleu": 23.64
+      },
+      {
+        "index": 12,
+        "true_lang": "mr",
+        "pred_lang": "mr",
+        "source_text": "वेळेवर मदत केल्याबद्दल मनापासून आभार!",
+        "ref_en": "Heartfelt thanks for helping on time!",
+        "pred_en": "Thank you so much for your timely help!",
+        "chrf": 23.02,
+        "bleu": 5.67
+      },
+      {
+        "index": 26,
+        "true_lang": "hi",
+        "pred_lang": "hi",
+        "source_text": "शिमला की यात्रा के लिए कौन सा मौसम सबसे अच्छा रहता है?",
+        "ref_en": "Which season is best for a trip to Shimla?",
+        "pred_en": "What is the best time to visit Shimla?",
+        "chrf": 27.99,
+        "bleu": 10.73
+      },
+      {
+        "index": 13,
+        "true_lang": "mr",
+        "pred_lang": "mr",
+        "source_text": "होय, नक्की चालेल.",
+        "ref_en": "Yes, that will definitely work.",
+        "pred_en": "Yes, it will work.",
+        "chrf": 30.02,
+        "bleu": 20.55
+      },
+      {
+        "index": 11,
+        "true_lang": "mr",
+        "pred_lang": "mr",
+        "source_text": "तुमचं काम खूप छान झालं, धन्यवाद!",
+        "ref_en": "Your work turned out really well, thank you!",
+        "pred_en": "You did a great job, thank you!",
+        "chrf": 30.49,
+        "bleu": 26.71
+      }
+    ]
+  },
+  "intent": {
+    "skipped": false,
+    "evaluated_count": 15,
+    "correct": 12,
+    "accuracy": 0.8,
+    "per_intent": {
+      "thanks": {
+        "correct": 3,
+        "total": 3,
+        "accuracy": 1.0
+      },
+      "general_inquiry": {
+        "correct": 2,
+        "total": 2,
+        "accuracy": 1.0
+      },
+      "meeting_request": {
+        "correct": 2,
+        "total": 2,
+        "accuracy": 1.0
+      },
+      "help_request": {
+        "correct": 2,
+        "total": 2,
+        "accuracy": 1.0
+      },
+      "complaint": {
+        "correct": 1,
+        "total": 2,
+        "accuracy": 0.5
+      },
+      "acknowledgement": {
+        "correct": 1,
+        "total": 2,
+        "accuracy": 0.5
+      },
+      "greeting": {
+        "correct": 1,
+        "total": 2,
+        "accuracy": 0.5
+      }
+    },
+    "mismatches": [
+      {
+        "index": 2,
+        "true_lang": "mr",
+        "script": "devanagari",
+        "text": "शुभ सकाळ! सर्व ठीक आहे ना?",
+        "english_text": "Good morning. Are you all right?",
+        "true_intent": "greeting",
+        "pred_intent": "general_inquiry",
+        "used_fallback": false
+      },
+      {
+        "index": 9,
+        "true_lang": "mr",
+        "script": "devanagari",
+        "text": "कालची फाईल अजून पाठवली नाही, त्यामुळे आमचे काम अडकले आहे.",
+        "english_text": "The file from yesterday hasn't been sent yet, so our work is stuck.",
+        "true_intent": "complaint",
+        "pred_intent": "help_request",
+        "used_fallback": false
+      },
+      {
+        "index": 13,
+        "true_lang": "mr",
+        "script": "devanagari",
+        "text": "होय, नक्की चालेल.",
+        "english_text": "Yes, it will work.",
+        "true_intent": "acknowledgement",
+        "pred_intent": "meeting_request",
+        "used_fallback": false
+      }
+    ]
+  },
+  "latency_ms": {
+    "detect": {
+      "count": 40,
+      "mean_ms": 4.21,
+      "p50_ms": 0.67,
+      "p95_ms": 14.43
+    },
+    "translate": {
+      "count": 34,
+      "mean_ms": 9960.55,
+      "p50_ms": 8566.43,
+      "p95_ms": 18876.12
+    },
+    "llm": {
+      "count": 15,
+      "mean_ms": 14680.38,
+      "p50_ms": 14403.82,
+      "p95_ms": 22347.48
+    },
+    "total": {
+      "count": 15,
+      "mean_ms": 24211.1,
+      "p50_ms": 24921.78,
+      "p95_ms": 35597.1
+    },
+    "total_scope": "full_pipeline_15_rows"
+  }
+}
