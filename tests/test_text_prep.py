@@ -361,3 +361,78 @@ def test_indic_clock_hour_before_baje_or_wajta_avoids_invented_hour(
     monkeypatch.setattr(translator, "_run_nllb_batch", drop_nllb)
     recovered = translator.translate("क्या कल शाम 5 बजे मिल सकते हैं?", "hi", "en")
     assert "(5)" in recovered
+
+
+def test_contextual_entity_release_preserves_names_dates_times_and_avoids_xz_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Distinct multi-sentence inputs stay separated in chunks so NLLB retains pronouns across sentences.
+    plans = split_into_chunks(
+        "My name is Rahul. I want to meet you tomorrow morning at 10.",
+        max_tokens=120,
+        count_tokens=estimate_token_count,
+    )
+    assert len(plans) == 1
+    assert plans[0].chunks == [
+        "My name is Rahul.",
+        "I want to meet you tomorrow morning at 10.",
+    ]
+
+    # Phonetically transliterated XZ placeholder ('एक्सझेड0क्यू') is still restored cleanly.
+    assert (
+        restore_tokens("Order एक्सझेड0क्यू confirmed.", {0: "#ORD-4052"}, target_lang="mr")
+        == "Order #ORD-4052 confirmed."
+    )
+
+    translator = NLLBTranslator(
+        chunk_max_tokens=120,
+        tokenizer=_DummyTokenizer(),
+        model=_DummyModel(),
+    )
+    seen_chunks: list[str] = []
+
+    def fake_contextual_nllb(
+        texts: list[str],
+        source_lang: LanguageCode,
+        target_lang: LanguageCode,
+    ) -> list[str]:
+        seen_chunks.extend(texts)
+        out: list[str] = []
+        for t in texts:
+            if "Rahul" in t and "morning at 10" not in t:
+                out.append("माझे नाव राहुल आहे.")
+            elif "morning at 10" in t:
+                out.append("मला उद्या सकाळी १० वाजता भेटायचं आहे.")
+            elif "5:30 PM" in t:
+                out.append("ऑर्डर XZ0Q वर 18/12/2026 सायंकाळी साडेपाच वाजता येईल.")
+            elif "3" in t and "call" in t:
+                out.append("Can I call you tomorrow at 3pm?")
+            else:
+                out.append(t)
+        return out
+
+    monkeypatch.setattr(translator, "_run_nllb_batch", fake_contextual_nllb)
+
+    # Human entities (Rahul, 10, 5:30 PM, 18/12/2026) remain visible to NLLB while #ORD-4052 stays XZ0Q.
+    mr_out = translator.translate(
+        "My name is Rahul. I want to meet you tomorrow morning at 10.",
+        "en",
+        "mr",
+    )
+    assert mr_out == "माझे नाव राहुल आहे. मला उद्या सकाळी १० वाजता भेटायचं आहे."
+    assert any("Rahul" in c for c in seen_chunks)
+    assert any("morning at 10." in c for c in seen_chunks)
+
+    order_out = translator.translate(
+        "Order #ORD-4052 arrives 18/12/2026 at 5:30 PM.",
+        "en",
+        "mr",
+    )
+    assert "#ORD-4052" in order_out
+    assert "18/12/2026" in order_out
+    assert "साडेपाच" in order_out and "(5:30" not in order_out
+
+    # Joined clock forms ('3pm?') must not trigger redundant parenthesized '(3)' suffix.
+    call_out = translator.translate("उद्या दुपारी 3 वाजता call करू का?", "mr", "en")
+    assert call_out == "Can I call you tomorrow at 3pm?"
+    assert "(3)" not in call_out

@@ -82,8 +82,13 @@ def test_romanized_routes_direct_hybrid_and_devanagari_nllb(
         direct_en_result=("Will you be able to come tomorrow?", True),
     )
 
-    # 1. Default route (direct_english): skips Devanagari conversion, caps confidence at Medium.
-    pipe_direct = BhashaSetuPipeline(detector=detector, translator=translator, llm_client=llm)  # type: ignore[arg-type]
+    # 1. Explicit direct_english route: skips Devanagari conversion, caps confidence at Medium.
+    pipe_direct = BhashaSetuPipeline(
+        detector=detector,
+        translator=translator,
+        llm_client=llm,  # type: ignore[arg-type]
+        romanized_route="direct_english",
+    )
     out_direct = pipe_direct.analyze_message(
         message="mala udya yeta yeil ka?",
         owner_language="en",
@@ -909,3 +914,113 @@ def test_hindi_3rd_person_singular_agreement_and_romanized_temporal_abstention(
         faq_text="",
     )
     assert out_leak.needs_clarification is True
+
+
+def test_phonetic_hybrid_romanized_marathi_translation_and_safe_abstention(
+    detector: LanguageDetector,
+) -> None:
+    from core.romanized import (
+        convert_romanized_to_devanagari,
+        is_plausible_indic_token,
+        repair_devanagari_from_romanized,
+    )
+
+    conv1 = convert_romanized_to_devanagari("Mala udya sakali 10 vajta bhetayla jamel ka?", "mr")
+    assert conv1.devanagari_text == "मला उद्या सकाळी 10 वाजता भेटायला जमेल का?"
+    assert conv1.recognized_ratio == 1.0
+    assert conv1.has_suspicious_oov is False
+
+    conv_disambig = convert_romanized_to_devanagari("aaj office band aahe ka chalu aahe?", "mr")
+    assert "आहे की चालू" in conv_disambig.devanagari_text
+
+    assert is_plausible_indic_token("bhetayla") is True
+    assert is_plausible_indic_token("xyzzy") is False
+    assert (
+        repair_devanagari_from_romanized(
+            "Mala udya sakali 10 vajta bhetayla jamel ka?",
+            "मला उद्या सकले 10 वज्ता भेटायला जमेल क?",
+            "mr",
+        )
+        == "मला उद्या सकाळी 10 वाजता भेटायला जमेल का?"
+    )
+
+    def mr_phonetic_tr(text: str, src: LanguageCode, tgt: LanguageCode) -> str:
+        if src == "mr" and tgt == "en":
+            if "भेटायला जमेल" in text:
+                return "Can you meet me at 10 a.m. tomorrow morning?"
+            if "पुण्याला" in text or "Pune" in text:
+                return "Are you coming to Pune on 15/12/2026?"
+            if "office" in text and "meeting" in text:
+                return "There is a meeting in the office today, please check."
+        if src == "en" and tgt == "mr":
+            if "10 a.m." in text:
+                return "तुम्ही मला उद्या सकाळी १० वाजता भेटू शकता का?"
+            if "15/12/2026" in text:
+                return "तुम्ही 15/12/2026 रोजी पुण्याला येणार आहात का?"
+            if "meeting in the office" in text:
+                return "आज कार्यालयात बैठक आहे, कृपया तपासा."
+        return text
+
+    llm = SpyLLMClient()
+    pipe = BhashaSetuPipeline(
+        detector=detector,
+        translator=FakeTranslator(fn=mr_phonetic_tr),
+        llm_client=llm,  # type: ignore[arg-type]
+    )
+
+    # Clear Romanized Marathi translates via NLLB without invoking redundant Ollama calls.
+    res = pipe.translate_text(
+        "Mala udya sakali 10 vajta bhetayla jamel ka?",
+        source_lang="auto",
+        target_lang="en",
+    )
+    assert res.needs_clarification is False
+    assert res.translated_text == "Can you meet me at 10 a.m. tomorrow morning?"
+    assert res.translation_confidence in ("Medium", "Low")
+    assert len(llm.direct_en_calls) == 0
+    assert len(llm.translit_calls) == 0
+
+    # Sentence-initial capitalized Indic words ('Tumhi') must not trigger false missing-name failures.
+    res_date = pipe.translate_text(
+        "Tumhi 15/12/2026 la Pune madhe yenar aahat ka?",
+        source_lang="auto",
+        target_lang="en",
+    )
+    assert res_date.needs_clarification is False
+    assert "15/12/2026" in res_date.translated_text
+    assert "Pune" in res_date.translated_text
+
+    # Code-mixed Romanized Marathi + English loanwords succeeds even when back-translation uses Devanagari nouns.
+    res_mixed = pipe.translate_text(
+        "Aaj office madhe meeting aahe, please check kara.",
+        source_lang="auto",
+        target_lang="en",
+    )
+    assert res_mixed.needs_clarification is False
+    assert "meeting in the office today" in res_mixed.translated_text.lower()
+
+    # Genuine gibberish / OOV tokens safely abstain without fabrication.
+    gibberish = pipe.translate_text("tumhi xyzzy blarg karal ka?", source_lang="auto", target_lang="en")
+    assert gibberish.needs_clarification is True
+    assert gibberish.translation_confidence == "Low"
+
+
+def test_marathi_natural_grammar_agreement_and_dotted_decimal_time() -> None:
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "आमची दुकान रविवारी बंद आहे आणि सकाळी ९.३० ते संध्याकाळी ६.३०पर्यंत खुली आहे.",
+            "mr",
+        )
+        == "आमचे दुकान रविवारी बंद आहे आणि सकाळी ९.३० ते संध्याकाळी ६.३०पर्यंत खुले आहे."
+    )
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "मी आज कार्यालय खुले आहे की नाही हे तपासू आणि लवकरच तुम्हाला कळवीन.",
+            "mr",
+        )
+        == "मी आज कार्यालय खुले आहे की नाही हे तपासीन आणि लवकरच तुम्हाला कळवीन."
+    )
+    # Must preserve genuine feminine nouns and plural/question forms untouched.
+    assert BhashaSetuPipeline._post_process_output("ही खिडकी खुली आहे.", "mr") == "ही खिडकी खुली आहे."
+    assert BhashaSetuPipeline._post_process_output("आम्ही लवकरच तपासू.", "mr") == "आम्ही लवकरच तपासू."
+    assert BhashaSetuPipeline._post_process_output("मी तपासू का?", "mr") == "मी तपासू का?"

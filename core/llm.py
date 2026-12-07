@@ -39,17 +39,19 @@ _UNTRANSLATED_INDIC_TOKENS: Final[frozenset[str]] = frozenset(
         "hai", "hain", "kya", "nahi", "naahi", "aahe", "aahet", "aahete",
         "ka", "ki", "ke", "se", "mein", "aur", "ani", "aani", "chya",
         "sathi", "saathi", "majha", "majhi", "majhya", "mazha", "mazhi",
-        "mazya", "udya", "aaj", "baje", "wajta", "wajale", "rupaye",
-        "gaya", "gayi", "gaye", "lai", "bhej", "pathva", "pathavla",
-        "pichle", "mahine", "mahin", "tarikh", "krupaya", "kripya",
-        "milni", "karaychi", "sandhyakali", "sakali", "dupari",
+        "mazya", "udya", "udyawar", "aaj", "baje", "wajta", "vajta", "wajale",
+        "rupaye", "gaya", "gayi", "gaye", "lai", "bhej", "pathva", "pathavla",
+        "pichle", "mahine", "mahin", "mahinyacha", "tarikh", "krupaya", "kripya",
+        "milni", "karaychi", "karaycha", "sandhyakali", "sakali", "sakale", "dupari",
         "ghyaychi", "ghyaycha", "ghyayche", "sutti", "chhutti", "paus",
-        "jevan", "jevanala", "bhetaycha", "yenar", "tumhi", "tumhala",
-        "amhi", "kalva", "aahat", "padtoy", "peene", "ghari",
-        "chhatri", "bhava", "banavle", "dukan", "dukaan", "chalu",
-        "shuru", "kiti", "kuthe", "kasa", "kashi", "kase", "tumcha",
-        "tumchi", "tumche", "mahiti", "mahit", "patta", "kramank",
-        "sampark", "bheta",
+        "jevan", "jevanala", "bhetaycha", "bhetayla", "bhetu", "jamel",
+        "shakto", "shakta", "shakal", "shaku", "yenar", "yeil", "tumhi",
+        "tumhala", "amhi", "kalva", "kalel", "aahat", "padtoy", "peene", "ghari",
+        "chhatri", "bhava", "banavle", "dukan", "dukaan", "chalu", "shuru",
+        "kiti", "kuthe", "kasa", "kashi", "kase", "tumcha", "tumchi", "tumche",
+        "mahiti", "mahit", "patta", "kramank", "sampark", "bheta", "pahije",
+        "paahije", "karal", "sangitle", "gelyapasun", "tankichi", "golya",
+        "patte", "dabba", "soy", "milail",
     }
 )
 
@@ -425,7 +427,10 @@ _BANNED_TOPIC_DRIFT_RE = re.compile(
     re.IGNORECASE,
 )
 _REPEAT_WORD_RUN_RE = re.compile(r"\b([a-z]{2,})(?:\s+\1){2,}\b", re.IGNORECASE)
-_TIME_TOKEN_RE = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", re.IGNORECASE)
+_TIME_TOKEN_RE = re.compile(
+    r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)(?=\W|$)",
+    re.IGNORECASE,
+)
 _BARE_HOUR_PHRASE_RE = re.compile(r"\b(?:until|till|at|from|by)\s+(\d{1,2})(?::(\d{2}))?\b", re.IGNORECASE)
 _CURRENCY_TOKEN_RE = re.compile(
     r"(?:₹|rs\.?|inr|\$|€)\s*(\d+(?:,\d+)*(?:\.\d+)?)|\b(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs\.?|inr)\b",
@@ -503,9 +508,10 @@ def _extract_normalized_times(text: str) -> set[str]:
     found: set[str] = set()
     for hr, mins, ampm in _TIME_TOKEN_RE.findall(text):
         m = mins or "00"
-        found.add(f"{int(hr)}:{m}{ampm.lower()}")
+        meridiem = ampm.replace(".", "").lower()
+        found.add(f"{int(hr)}:{m}{meridiem}")
         if m == "00":
-            found.add(f"{int(hr)}{ampm.lower()}")
+            found.add(f"{int(hr)}{meridiem}")
     return found
 
 
@@ -582,9 +588,10 @@ def _validate_semantic_and_grounding(
         for hr, mins, ampm in _TIME_TOKEN_RE.findall(reply):
             hr_int = int(hr)
             m = mins or "00"
-            norm_t = f"{hr_int}:{m}{ampm.lower()}"
-            alt_t = f"{hr_int}{ampm.lower()}" if m == "00" else norm_t
-            opp = "pm" if ampm.lower() == "am" else "am"
+            meridiem = ampm.replace(".", "").lower()
+            norm_t = f"{hr_int}:{m}{meridiem}"
+            alt_t = f"{hr_int}{meridiem}" if m == "00" else norm_t
+            opp = "pm" if meridiem == "am" else "am"
             opp_t = f"{hr_int}:{m}{opp}"
             opp_alt = f"{hr_int}{opp}" if m == "00" else opp_t
             in_explicit_times = norm_t in allowed_times or alt_t in allowed_times
@@ -688,6 +695,7 @@ class OllamaLLMClient:
         self.num_ctx = num_ctx
         self.num_predict = num_predict
         self._client = client
+        self._owned_client: httpx.Client | None = None
         self._translit_cache: dict[str, str] = {}
         self._romanized_en_cache: dict[str, str] = {}
 
@@ -730,7 +738,7 @@ class OllamaLLMClient:
         if cached is not None:
             return cached, True
 
-        max_tokens = max(200, min(512, len(cleaned) * 3))
+        max_tokens = min(384, max(80, len(cleaned) * 3))
         prompts = [
             (
                 "Convert EVERY word in this Romanized Hindi, Marathi, or Hinglish text into pure Devanagari script. "
@@ -785,7 +793,7 @@ class OllamaLLMClient:
         if cached is not None:
             return cached, True
 
-        max_tokens = max(200, min(512, len(cleaned) * 3))
+        max_tokens = min(256, max(64, len(cleaned) * 3))
         lang_clause = (
             f"in Romanized {lang_tag}"
             if lang_tag in ("Marathi", "Hindi")
@@ -1068,23 +1076,21 @@ class OllamaLLMClient:
         return apply_signature_to_analysis(analysis, owner_name)
 
     def _get_client(self) -> _ClientContext:
-        return _ClientContext(self._client, self.timeout_seconds)
+        if self._client is not None:
+            return _ClientContext(self._client)
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.Client(timeout=self.timeout_seconds)
+        return _ClientContext(self._owned_client)
 
 
 class _ClientContext:
-    """Context manager reusing an injected httpx.Client or creating a short-lived one."""
+    """Context manager reusing an injected or pooled httpx.Client across Ollama requests."""
 
-    def __init__(self, injected: httpx.Client | None, timeout: float) -> None:
-        self._injected = injected
-        self._timeout = timeout
-        self._owned: httpx.Client | None = None
+    def __init__(self, shared_client: httpx.Client) -> None:
+        self._shared = shared_client
 
     def __enter__(self) -> httpx.Client:
-        if self._injected is not None:
-            return self._injected
-        self._owned = httpx.Client(timeout=self._timeout)
-        return self._owned
+        return self._shared
 
     def __exit__(self, *args: object) -> None:
-        if self._owned is not None:
-            self._owned.close()
+        return None

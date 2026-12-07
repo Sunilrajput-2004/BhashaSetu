@@ -575,6 +575,23 @@ def test_validation_accepts_hedged_phrases_and_rejects_closed_contradiction() ->
     )
     assert _validate_semantic_and_grounding(hedged_when, "Can we meet tomorrow at 4?", "") == []
 
+    hedged_dotted_ampm = LLMAnalysis(
+        intent="meeting_request",
+        sentiment="neutral",
+        urgency="medium",
+        formal_reply="Thank you for asking. I will check tomorrow's 10 AM availability and let you know shortly.",
+        friendly_reply="Hello! Let me check if 10 AM tomorrow works and message you soon.",
+        short_reply="I will check 10 AM tomorrow and confirm soon.",
+    )
+    assert (
+        _validate_semantic_and_grounding(
+            hedged_dotted_ampm,
+            "Can you meet me at 10 a.m. tomorrow morning?",
+            "",
+        )
+        == []
+    )
+
     contradiction = LLMAnalysis(
         intent="general_inquiry",
         sentiment="neutral",

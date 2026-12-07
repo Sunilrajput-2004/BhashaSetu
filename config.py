@@ -9,7 +9,7 @@ from typing import Final, Literal
 
 LanguageCode = Literal["mr", "hi", "en"]
 ToneLabel = Literal["Formal", "Friendly", "Short"]
-RomanizedRouteType = Literal["devanagari_nllb", "direct_english", "hybrid"]
+RomanizedRouteType = Literal["phonetic_hybrid", "devanagari_nllb", "direct_english", "hybrid"]
 
 PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent
 DATA_DIR: Final[Path] = PROJECT_ROOT / "data"
@@ -102,7 +102,7 @@ TRANSLATION_CONFIDENCE_MEDIUM_CHRF: Final[float] = 30.0
 ROMANIZED_CONVERTED_NOTE: Final[str] = "Romanized, converted automatically"
 ROMANIZED_ROUTE: Final[RomanizedRouteType] = os.getenv(  # type: ignore[assignment]
     "BHASHASETU_ROMANIZED_ROUTE",
-    "direct_english",
+    "phonetic_hybrid",
 )
 ROMANIZED_APPROXIMATE_WARNING: Final[str] = "Romanized text, meaning may be approximate."
 

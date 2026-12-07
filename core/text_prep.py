@@ -11,7 +11,7 @@ TokenCounter = Callable[[str], int]
 
 _PLACEHOLDER_PREFIX: Final[str] = "XZ"
 _PLACEHOLDER_SUFFIX: Final[str] = "Q"
-_PLACEHOLDER_RE = re.compile(r"XZ\s*(\d+)\s*Q", re.IGNORECASE)
+_PLACEHOLDER_RE = re.compile(r"(?:XZ|एक्सझेड)\s*(\d+)\s*(?:Q|क्यू)", re.IGNORECASE)
 _DEVANAGARI_DIGITS_RE = re.compile(r"[\u0966-\u096F]")
 _DEVANAGARI_TO_ASCII_DIGITS: Final[dict[int, str]] = str.maketrans("०१२३४५६७८९", "0123456789")
 
@@ -341,7 +341,7 @@ def _pack_parts(
     """Keep sentences separate (only merging tiny <20-token fragments) up to max_tokens."""
     chunks: list[str] = []
     buffer: list[str] = []
-    tiny_merge_limit = min(20, max_tokens)
+    tiny_merge_limit = min(4, max_tokens)
 
     for part in parts:
         clean_part = part.strip()

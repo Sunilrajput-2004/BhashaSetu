@@ -2,7 +2,7 @@
 
 **Verdict:** `READY`
 
-All release-blocking defects identified in the prior QA pass, along with NLLB bare clock-digit distortion and Romanized Marathi mis-pivots, have been resolved without UI/theme changes, unrelated module edits, hardcoded sample-specific patches, or weakened validation. Three minor, non-blocking localization/recovery nuances are documented under Remaining Limitations.
+All release-blocking defects identified in the prior QA pass, along with Romanized Marathi translation/latency issues (Issue 1 & Issue 3) and natural English → Marathi grammar/entity handling (Issue 2), have been resolved without UI/theme changes, unrelated module edits, hardcoded sample-specific patches, or weakened validation. Updated automated, live `NLLB-200` + `qwen2.5:3b`, and performance measurements are documented in Section 5.
 
 ---
 
@@ -10,19 +10,21 @@ All release-blocking defects identified in the prior QA pass, along with NLLB ba
 
 | Check | Command | Before | After |
 | :--- | :--- | :--- | :--- |
-| Test suite | `.venv\Scripts\python.exe -m pytest -v` | 66 passed | **70 passed in 7.51s** (0 failed, 0 skipped; +4 regression tests) |
+| Test suite | `.venv\Scripts\python.exe -m pytest -v` | 66 passed | **73 passed in 6.15s** (0 failed, 0 skipped; +7 regression tests total) |
 | Dependency consistency | `.venv\Scripts\python.exe -m pip check` | `No broken requirements found.` | **`No broken requirements found.`** |
 | Diff hygiene | `git diff --check` | Clean | **Clean (exit 0)** |
 
-### Changed Files (`7 files changed, 1006 insertions(+), 72 deletions(-)`)
+### Changed & Added Files (`8 modified files: 696 insertions(+), 99 deletions(-)` + untracked modules/report)
 - `config.py`
 - `core/llm.py`
 - `core/pipeline.py`
+- `core/romanized.py` *(new general Romanized-to-Devanagari phonetic/grammatical module)*
+- `core/text_prep.py`
 - `core/translate.py`
 - `tests/test_llm.py`
 - `tests/test_pipeline.py`
 - `tests/test_text_prep.py`
-- `FINAL_RELEASE_READINESS_REPORT.md` (untracked QA report)
+- `FINAL_RELEASE_READINESS_REPORT.md` *(untracked QA report)*
 
 ---
 
@@ -103,6 +105,40 @@ All release-blocking defects identified in the prior QA pass, along with NLLB ba
 ---
 
 ## 4. Remaining Minor Non-Blocking Limitations
-1. `_release_indic_clock_placeholders` checks `\b{ascii_hr}\b` after translation, so joined tokens like `"5pm?"` (without whitespace before `pm`) trigger a benign parenthesized digit recovery (`"5pm? (5)"` observed in `mr_unseen_appt`).
-2. When `?` appears in a pure greeting (`"सुप्रभात! कैसे हैं आप?"` -> `"Good morning! How are you?"`) and `qwen2.5:3b` fails the identical-tone check twice, `_infer_fallback_intent` classifies the fallback as `general_inquiry` rather than `greeting` (`hi_unseen_greeting`).
-3. NLLB literal phrase translations occasionally surface in hedged replies (`"get back to you"` -> `"वापस मिल जाएगा"` / `"आपसे मिलूंगा"`; `"update you soon"` -> `"आपको अद्यतन करूंगा"` / `"तुम्हाला अद्यतनित करीन"`), and masked TitleCase day abbreviations/plurals such as `"Saturdays"` / `"Sat"` remain in English.
+1. When `?` appears in a pure greeting (`"सुप्रभात! कैसे हैं आप?"` -> `"Good morning! How are you?"`) and `qwen2.5:3b` fails the identical-tone check twice, `_infer_fallback_intent` classifies the fallback as `general_inquiry` rather than `greeting` (`hi_unseen_greeting`).
+2. NLLB literal phrase translations occasionally surface in hedged replies (`"get back to you"` -> `"वापस मिल जाएगा"` / `"आपसे मिलूंगा"`; `"update you soon"` -> `"आपको अद्यतन करूंगा"` / `"तुम्हाला अद्यतनित करीन"`), and masked TitleCase day abbreviations/plurals such as `"Saturdays"` / `"Sat"` remain in English.
+3. For Latin-script gibberish lacking Indic markers (`"te ho xyz"` or pure keyboard smash `"asdfghjkl qwert zxcvbn"`), `lingua` still detects English (`en`) so `auto -> en` treats it as same-language skipped rather than Romanized Indic, and in `analyze_message` Stage 2 `qwen2.5:3b` reply drafting on CPU can take ~13–32 s depending on response length even after Stage 1 translation drops to ~4.8–5.3 s.
+
+---
+
+## 5. Manual QA Follow-Up Fixes (Romanized Marathi, Natural Marathi Grammar & Performance)
+
+### 5.1 Root Causes Identified & Resolved
+- **Issue 1 — Romanized Marathi Translation Failure & Hallucination (`core/romanized.py`, `config.py`, `core/pipeline.py`):**
+  - **Root cause:** `qwen2.5:3b` (`direct_english`) hallucinated on colloquial Romanized Marathi (`"Mala udya sakali 10 vajta bhetayla jamel ka?"` → `"What time does the jamel start in the morning at 10 o'clock?"`; `"udya sakali 10 vajta bhetu shakto ka"` → `"Udyawar Sakale 10th batch graduates can come now."`), while Ollama Devanagari transliteration dropped Marathi vowels (`सकले`, `वज्ता`, `क`). In addition, `check_romanized_content_preserved` flagged sentence-initial capitalized Indic pronouns (`"Mala"`, `"Tumhi"`) as missing proper nouns, and cross-script `chrF` penalized code-mixed English nouns (`office`, `meeting`, `please`, `check`).
+  - **Fix:** Added `core/romanized.py` (`convert_romanized_to_devanagari`, `phonetic_to_devanagari`, `is_plausible_indic_token`, `repair_devanagari_from_romanized`) combining structural/English loanword/TitleCase preservation, closed-class Marathi/Hindi grammar mapping, `"आहे का चालू" → "आहे की चालू"` disambiguation, and phonotactic gibberish detection. Switched default `ROMANIZED_ROUTE` in `config.py` to `"phonetic_hybrid"` so confident Romanized Marathi goes straight to Devanagari + `NLLB-200` with round-trip semantic verification and strict safe abstention (`needs_clarification=True`, `Low` confidence) on gibberish/unverified inputs.
+- **Issue 2 — Unnatural English → Marathi Grammar (`core/translate.py`, `core/text_prep.py`, `core/pipeline.py`):**
+  - **Root cause:** Masking human-readable names, dates, times, currencies, and standalone numbers as opaque `XZ<n>Q` tokens deprived NLLB of grammatical cues (`"My name is Rahul. I want to meet you tomorrow morning at 10."` → `"माझं नाव Rahul आहे. उद्या सकाळी 10 मध्ये भेटायचं आहे."`, `"at 10"` → `"10 मध्ये"`, `"on 15/12/2026"` → `"15/12/2026 वर"`, plus `एक्सझेड0क्यू` leaks), and merging adjacent sentences (`tiny_merge_limit = 20`) caused NLLB to drop `"मला"` across sentence boundaries.
+  - **Fix:** In `core/translate.py` (`_release_contextual_entities`), keep URLs, emails, `@mentions`, emojis, phone numbers, and ref IDs (`#ORD-4052`, `INV-2026-089`) masked while leaving names, dates, times, currencies, and plain numbers readable for NLLB with numeric survival checks; reduced `tiny_merge_limit` in `core/text_prep.py` from `20` to `4`; decoded phonetic `एक्सझेड(\d+)क्यू` in `restore_tokens`; fixed `(?!\d)` digit boundaries (`"3pm?"` no longer emits `(3)`); and added Marathi agreement post-edits in `core/pipeline.py` (`दुकान/कार्यालय ... खुली आहे → खुले आहे` across dotted times like `९.३०`, and `"मी ... तपासू → तपासीन"` in declarative clauses).
+- **Issue 3 — Romanized Marathi 30.34 s Latency Bottleneck (`core/pipeline.py`, `core/llm.py`):**
+  - **Root cause:** Before this fix, a failing Romanized Marathi message ran up to 2 `translate_romanized_to_english` LLM calls (5–12 s each) + `NLLB(en→mr)` (3.5 s) + up to 3 `transliterate_to_devanagari` LLM calls (7–20 s) + `NLLB(mr→en)` (2.5 s) + optional clarification reply translations and repeated TCP client creation — ~18.6 s (`translate_text`) to ~30.34 s before returning original text. Also `_TIME_TOKEN_RE` in `core/llm.py` did not match dotted `"10 a.m."` against `"10 AM"`, triggering 20 s repair retries in `analyze_and_draft`.
+  - **Fix:** Eliminated unnecessary serial LLM hops via `"phonetic_hybrid"` + fast fail on suspicious OOV (`0.00 s` abstention), reused `precomputed_chrf`, disabled redundant `num_beams=5` retries on already-verified Romanized routes, reused pooled `httpx.Client` connections in `OllamaLLMClient`, capped direct translation `max_tokens`, and normalized `a.m.`/`p.m.` in `_TIME_TOKEN_RE`.
+
+### 5.2 Measured Live Results & Latency (`NLLB-200` + `qwen2.5:3b`, cold cache per item)
+
+| Scenario / Input | Before | After (Measured Live) | Confidence / Outcome |
+| :--- | :--- | :--- | :--- |
+| `"Mala udya sakali 10 vajta bhetayla jamel ka?"` (`translate_text`) | ~18.6 s–30.34 s, returned original/clarify | **5.42 s** (`5.6x` faster): `"Can you meet me at 10 a.m. tomorrow morning?"` | `Medium` (`Approximate`), `clar=False` |
+| `"Mala udya sakali 10 vajta bhetayla jamel ka?"` (`analyze_message` Stage 1) | ~30.34 s, returned original/clarify | **4.86 s** (`6.2x` faster) Stage 1 (`37.48 s` total w/ Stage 2 LLM `32.62 s`) | `meeting_request`, `Medium`, `clar=False` |
+| `"udya sakali 10 vajta bhetu shakto ka"` (`translate_text` / Stage 1) | ~16.9 s–30 s, returned original/clarify | **4.48 s** (`translate_text`) / **5.25 s** Stage 1 (`18.36 s` total): `"Can I see you tomorrow morning at 10:00?"` | `meeting_request`, `Medium`, `clar=False` |
+| `"udya sandhyakali 6 vajta pustak gheun yeu ka?"` | Unverified / slow | **5.65 s**: `"Can I bring the book tomorrow at 6 p.m.?"` | `Medium`, `clar=False` |
+| `"aai ghari nahiye, sandhyakali 6 vajta yeil."` | Unverified / slow | **5.76 s**: `"Mom's not home. She'll be home at 6:00 p.m."` | `Medium`, `clar=False` |
+| `"Aaj office madhe meeting aahe, please check kara."` | Mixed loanword risk | **4.90 s**: `"There's a meeting in the office today, please check."` | `Low` (`Approximate`), `clar=False` |
+| `"Tumhi 15/12/2026 la Pune madhe yenar aahat ka?"` | Flagged `'Tumhi'` missing | **5.29 s**: `"Are you coming to Pune on 15/12/2026?"` | `Medium`, `clar=False` |
+| Uncertain: `"mala branto kalipojam bhetu ka?"` | Guess `"Bronto today"` | **10.79 s**: Safe clarification prompt | `Low`, `clar=True` |
+| Gibberish: `"tumhi xyzzy blarg karal ka?"`, `"udya pqrst 10 vajta"` | Slow multi-call retries | **0.00 s**: Immediate safe clarification prompt | `Low`, `clar=True` |
+| `"My name is Rahul. I want to meet you tomorrow morning at 10."` (`en→mr`) | `"माझं नाव Rahul आहे. उद्या सकाळी 10 मध्ये भेटायचं आहे."` | **6.18 s** (`chrF 65.87`): `"माझे नाव राहुल आहे. मला उद्या सकाळी १० वाजता भेटायचं आहे."` | `High` (`translate_text`) |
+| `"Her name is Sneha. She will arrive on 15/12/2026 at 5:30 PM."` (`en→mr`) | `"15/12/2026 वर 5:30 PM वर"` | **7.41 s** (`chrF 65.68`): `"तिचं नाव स्नेहा आहे. ती 15/12/2026 रोजी सायंकाळी 5:30 वाजता येईल."` | `High` |
+| `"Order #ORD-4052 dated 18/12/2026 will cost ₹1,250."` (`en→mr`) | Garbled order phrasing | **9.32 s** (`chrF 56.56`): `"18/12/2026 रोजी दिलेली #ORD-4052 ऑर्डरची किंमत ₹1,250 असेल."` | `High` |
+| `"Our shop is closed on Sunday and open from 9:30 AM to 6:30 PM."` (`en→mr`) | `"खुली आहे"` feminine mismatch | **8.72 s** (`chrF 63.59`): `"आमचे दुकान रविवारी बंद आहे आणि सकाळी ९.३० ते संध्याकाळी ६.३०पर्यंत खुले आहे."` | `High` |
+| Mixed EN+MR & 6 standalone translation directions (`mr↔hi`, `hi↔en`, `mr→en`, `en→mr`) | N/A | **3.54 s – 7.36 s** (`Hi, I want to see you tomorrow at 10 a.m. Are you free in the evening?` and all 6 directions clean) | `Medium`–`High` |

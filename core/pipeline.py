@@ -37,6 +37,11 @@ from core.llm import (
     count_untranslated_indic_words,
     is_pure_devanagari,
 )
+from core.romanized import (
+    convert_romanized_to_devanagari,
+    is_indic_lexical_word,
+    repair_devanagari_from_romanized,
+)
 from core.schemas import (
     ConversationTurn,
     DetectionResult,
@@ -237,6 +242,7 @@ def _skeleton_matches(
 def _romanized_semantic_overlap(
     original_romanized: str,
     back_devanagari: str,
+    surviving_english: str = "",
 ) -> tuple[float, int, int]:
     """Measure phonetic consonant-skeleton overlap between Romanized input and NLLB back-translation."""
     content_tokens = [
@@ -247,12 +253,14 @@ def _romanized_semantic_overlap(
     if not content_tokens:
         return 1.0, 0, 0
     back_tokens = re.findall(r"[\u0900-\u097F]+|[A-Za-z]{3,}", back_devanagari)
-    if not back_tokens:
+    eng_tokens = set(re.findall(r"[a-z]{3,}", surviving_english.lower())) if surviving_english else set()
+    if not back_tokens and not eng_tokens:
         return 0.0, 0, len(content_tokens)
     matched = sum(
         1
         for tok in content_tokens
-        if _skeleton_matches(tok, back_tokens, allow_single_char_exact=True)
+        if (tok in eng_tokens and tok not in _TRANSLATION_FAIL_INDIC_STOPWORDS)
+        or _skeleton_matches(tok, back_tokens, allow_single_char_exact=True)
     )
     return matched / len(content_tokens), matched, len(content_tokens)
 
@@ -288,11 +296,14 @@ def check_romanized_content_preserved(
     if missing_entities:
         issues.append(f"missing entity/ID(s): {', '.join(missing_entities)}")
 
-    # Forward check: capitalized proper nouns in original Romanized text should survive.
+    # Forward check: capitalized proper nouns in original Romanized text should survive
+    # (exclude capitalized common Indic pronouns/adverbs such as 'Mala', 'Tumhi', 'Udya').
     orig_cap_tokens = [
         tok
         for tok in re.findall(r"\b[A-Z][a-zA-Z]{2,}\b", original_text)
-        if tok.lower() not in _PROPER_NOUN_IGNORE and not _PRESERVED_ENTITY_RE.fullmatch(tok)
+        if tok.lower() not in _PROPER_NOUN_IGNORE
+        and not is_indic_lexical_word(tok)
+        and not _PRESERVED_ENTITY_RE.fullmatch(tok)
     ]
     eng_all_words = re.findall(r"[A-Za-z]+", english_text)
     missing_names = [
@@ -353,6 +364,7 @@ class _RomanizedResolution:
     clarification_reason: str | None
     ollama_offline: bool
     warnings: list[str]
+    precomputed_chrf: float | None = None
 
 
 def _score_to_confidence(chrf_score: float) -> TranslationConfidenceLevel:
@@ -698,8 +710,9 @@ class BhashaSetuPipeline:
         source_lang: LanguageCode,
         target_lang: LanguageCode,
         romanized_unconverted: bool = False,
+        allow_beam_retry: bool = True,
     ) -> tuple[str, TranslationConfidenceLevel, float | None, list[str]]:
-        """Translate text, evaluate back-translation chrF, and retry once with 5 beams if Low."""
+        """Translate text, evaluate back-translation chrF, and optionally retry with 5 beams if Low."""
         cleaned = text.strip()
         if not cleaned or source_lang == target_lang or not re.search(r"[A-Za-z0-9\u0900-\u097F]", cleaned):
             return cleaned, "High", None, []
@@ -721,7 +734,7 @@ class BhashaSetuPipeline:
         score = round(float(sacrebleu.sentence_chrf(back_text, [cleaned]).score), 2)
         badge = _score_to_confidence(score)
 
-        if badge == "Low":
+        if badge == "Low" and allow_beam_retry:
             retry_trans, retry_err = self._call_translator(
                 cleaned,
                 source_lang,
@@ -792,11 +805,14 @@ class BhashaSetuPipeline:
         source_lang: LanguageCode,
         direct_en: str,
         converted_text: str | None,
+        precomputed_chrf: float | None = None,
     ) -> tuple[TranslationConfidenceLevel, float | None, list[str]]:
         warnings: list[str] = []
         badge: TranslationConfidenceLevel = "Medium"
-        score: float | None = None
-        if converted_text and source_lang in ("mr", "hi"):
+        score: float | None = precomputed_chrf
+        if score is not None:
+            badge = _score_to_confidence(score)
+        elif converted_text and source_lang in ("mr", "hi"):
             back_text, back_err = self._call_translator(direct_en, "en", source_lang)
             if not back_err and back_text.strip():
                 score = round(
@@ -849,34 +865,112 @@ class BhashaSetuPipeline:
         except TypeError:
             return direct_fn(cleaned)
 
+    def _verify_deva_translation_to_en(
+        self,
+        cleaned: str,
+        candidate_deva: str,
+        source_lang: LanguageCode,
+        unknown_lower_tokens: set[str] | None = None,
+    ) -> tuple[str | None, float | None, str | None]:
+        """Translate Devanagari candidate to English via NLLB and verify round-trip faithfulness."""
+        if not candidate_deva.strip() or source_lang not in ("mr", "hi"):
+            return None, None, None
+
+        en_text, err = self._call_translator(candidate_deva, source_lang, "en")
+        en_clean = en_text.strip()
+        if err or not en_clean:
+            return None, None, None
+        en_lower = en_clean.lower()
+        if (
+            _DEVANAGARI_RE.search(en_clean)
+            or en_lower.startswith("what is the meaning of")
+            or count_untranslated_indic_words(en_clean) >= 1
+        ):
+            return None, None, None
+
+        if unknown_lower_tokens:
+            en_word_set = set(_LATIN_WORD_RE.findall(en_lower))
+            if unknown_lower_tokens & en_word_set:
+                return None, None, None
+
+        content_ok, _ = check_romanized_content_preserved(cleaned, candidate_deva, en_clean)
+        if not content_ok:
+            return None, None, None
+
+        back_text, back_err = self._call_translator(en_clean, "en", source_lang)
+        if back_err or not _DEVANAGARI_RE.search(back_text):
+            return None, None, back_text if not back_err else None
+
+        ratio, matched, total = _romanized_semantic_overlap(cleaned, back_text, en_clean)
+        chrf_score = round(float(sacrebleu.sentence_chrf(back_text, [candidate_deva]).score), 2)
+        has_latin_loanwords = len(re.findall(r"\b[a-z]{3,}\b", candidate_deva.lower())) >= 2
+        if has_latin_loanwords and ratio >= 0.60 and matched >= 3:
+            min_chrf = 5.0
+        elif has_latin_loanwords and ratio >= 0.50:
+            min_chrf = 10.0
+        else:
+            min_chrf = 22.0
+        if total == 0:
+            semantic_ok = chrf_score >= 25.0
+        elif total == 1:
+            semantic_ok = matched >= 1 and chrf_score >= 18.0
+        else:
+            semantic_ok = matched >= 2 and ratio >= 0.38 and chrf_score >= min_chrf
+
+        if not semantic_ok:
+            return None, chrf_score, back_text
+        return en_clean, chrf_score, back_text
+
     def _should_abstain_romanized_direct(
         self,
         cleaned: str,
         initial_det: DetectionResult,
         direct_en: str,
         converted_display: str | None,
-    ) -> tuple[bool, str | None]:
-        """Detect completely unrelated LLM guesses on Romanized Marathi/Hindi via NLLB cross-check."""
+    ) -> tuple[bool, str | None, str | None, float | None]:
+        """Verify direct LLM translation; recover via phonetic Devanagari + NLLB before abstaining."""
         if initial_det.language not in ("mr", "hi") or not direct_en.strip():
-            return False, converted_display
+            return False, converted_display, None, None
         if count_untranslated_indic_words(direct_en) >= 1:
-            return True, converted_display
+            conv = convert_romanized_to_devanagari(cleaned, initial_det.language)
+            if not conv.has_suspicious_oov and conv.recognized_ratio >= 0.70:
+                recovered_en, rec_chrf, _ = self._verify_deva_translation_to_en(
+                    cleaned,
+                    conv.devanagari_text,
+                    initial_det.language,
+                    unknown_lower_tokens={t.lower() for t in conv.unknown_tokens},
+                )
+                if recovered_en is not None:
+                    return False, conv.devanagari_text, recovered_en, rec_chrf
+            return True, converted_display, None, None
+
         back_text, back_err = self._call_translator(direct_en, "en", initial_det.language)
         if back_err or not _DEVANAGARI_RE.search(back_text):
-            return False, converted_display
+            return False, converted_display, None, None
 
-        ratio, matched, total = _romanized_semantic_overlap(cleaned, back_text)
+        ratio, matched, total = _romanized_semantic_overlap(cleaned, back_text, direct_en)
         content_ok, _ = check_romanized_content_preserved(cleaned, converted_display, direct_en)
-        if total < 2 or (matched > 0 and (total < 3 or ratio > 0.25) and content_ok):
-            return False, converted_display
+        if total < 2 or ((matched >= 2 or (total < 3 and matched > 0)) and ratio >= 0.35 and content_ok):
+            return False, converted_display, None, None
+
+        conv = convert_romanized_to_devanagari(cleaned, initial_det.language)
+        if not conv.has_suspicious_oov and conv.recognized_ratio >= 0.70:
+            recovered_en, rec_chrf, _ = self._verify_deva_translation_to_en(
+                cleaned,
+                conv.devanagari_text,
+                initial_det.language,
+                unknown_lower_tokens={t.lower() for t in conv.unknown_tokens},
+            )
+            if recovered_en is not None:
+                return False, conv.devanagari_text, recovered_en, rec_chrf
 
         cand = converted_display
         if cand is None:
             cand, conv_online = self._transliterate_pure(cleaned)
             if not conv_online:
-                return False, None
+                return False, None, None, None
         if not cand:
-            return True, None
+            return True, None, None, None
 
         deva_en, deva_err = self._call_translator(cand, initial_det.language, "en")
         cross_deva_chrf = float(sacrebleu.sentence_chrf(back_text, [cand]).score)
@@ -886,11 +980,12 @@ class BhashaSetuPipeline:
             else 0.0
         )
         abstain = (
-            (cross_deva_chrf < 28.0 and cross_en_chrf < 25.0)
+            (total >= 3 and ratio < 0.35 and (cross_deva_chrf < 45.0 or cross_en_chrf < 45.0))
+            or (cross_deva_chrf < 28.0 and cross_en_chrf < 25.0)
             or (ratio <= 0.25 and cross_deva_chrf < 26.0)
             or (not content_ok and cross_en_chrf < 45.0)
         )
-        return abstain, cand if converted_display is not None else None
+        return abstain, (cand if converted_display is not None else None), None, None
 
     @staticmethod
     def _uncertain_romanized_reason(initial_det: DetectionResult) -> str:
@@ -935,16 +1030,143 @@ class BhashaSetuPipeline:
             "Ollama is offline — translated Romanized text directly; "
             f"{ROMANIZED_APPROXIMATE_WARNING.lower()}"
         )
+        base_warnings = [
+            w for w in initial_det.warnings if "expects Devanagari script" not in w
+        ]
+
+        if route == "phonetic_hybrid":
+            conv = convert_romanized_to_devanagari(cleaned, initial_det.language)
+            unknown_lowers = {t.lower() for t in conv.unknown_tokens}
+            if conv.has_suspicious_oov or (
+                conv.recognized_ratio < 0.45 and initial_det.language == "mr"
+            ):
+                reason = self._uncertain_romanized_reason(initial_det)
+                return _RomanizedResolution(
+                    effective_text=cleaned,
+                    detection=initial_det,
+                    seg_pairs=list(initial_pairs),
+                    converted_text=None,
+                    converted_note=None,
+                    direct_english_text=None,
+                    needs_clarification=True,
+                    clarification_reason=reason,
+                    ollama_offline=False,
+                    warnings=[reason],
+                )
+
+            if initial_det.language == "mr" and conv.recognized_ratio >= 0.65:
+                verified_en, verified_chrf, back_text = self._verify_deva_translation_to_en(
+                    cleaned,
+                    conv.devanagari_text,
+                    "mr",
+                    unknown_lower_tokens=unknown_lowers,
+                )
+                if verified_en is not None:
+                    return _RomanizedResolution(
+                        effective_text=cleaned,
+                        detection=initial_det,
+                        seg_pairs=list(initial_pairs),
+                        converted_text=conv.devanagari_text,
+                        converted_note=ROMANIZED_CONVERTED_NOTE,
+                        direct_english_text=verified_en,
+                        needs_clarification=False,
+                        clarification_reason=None,
+                        ollama_offline=False,
+                        warnings=base_warnings,
+                        precomputed_chrf=verified_chrf,
+                    )
+
+                # If verification saw no Devanagari back-translation (e.g. minimal mock offline),
+                # or partial phonetic coverage, consult Ollama once before concluding.
+                if conv.recognized_ratio < 0.90 or not _DEVANAGARI_RE.search(back_text or ""):
+                    cand, conv_online = self._transliterate_pure(cleaned)
+                    if not conv_online:
+                        return _RomanizedResolution(
+                            effective_text=cleaned,
+                            detection=initial_det,
+                            seg_pairs=list(initial_pairs),
+                            converted_text=None,
+                            converted_note=None,
+                            direct_english_text=None,
+                            needs_clarification=False,
+                            clarification_reason=None,
+                            ollama_offline=True,
+                            warnings=[offline_warn],
+                        )
+                    if cand:
+                        repaired = repair_devanagari_from_romanized(cleaned, cand, "mr")
+                        cand_en, cand_chrf, _ = self._verify_deva_translation_to_en(
+                            cleaned,
+                            repaired,
+                            "mr",
+                            unknown_lower_tokens=unknown_lowers,
+                        )
+                        if cand_en is not None:
+                            return _RomanizedResolution(
+                                effective_text=cleaned,
+                                detection=initial_det,
+                                seg_pairs=list(initial_pairs),
+                                converted_text=repaired,
+                                converted_note=ROMANIZED_CONVERTED_NOTE,
+                                direct_english_text=cand_en,
+                                needs_clarification=False,
+                                clarification_reason=None,
+                                ollama_offline=False,
+                                warnings=base_warnings,
+                                precomputed_chrf=cand_chrf,
+                            )
+
+                reason = self._uncertain_romanized_reason(initial_det)
+                return _RomanizedResolution(
+                    effective_text=cleaned,
+                    detection=initial_det,
+                    seg_pairs=list(initial_pairs),
+                    converted_text=None,
+                    converted_note=None,
+                    direct_english_text=None,
+                    needs_clarification=True,
+                    clarification_reason=reason,
+                    ollama_offline=False,
+                    warnings=[reason],
+                )
+
+            # For Romanized Hindi or lower-coverage Marathi, use direct LLM route cleanly with phonetic recovery.
+            route = "direct_english"
 
         # Routes (b) direct_english and (c) hybrid both use LLM direct English translation.
         if route in ("direct_english", "hybrid"):
             direct_res = self._call_direct_romanized_en(cleaned, initial_det.language_name)
             if direct_res is None:
-                # Fallback if a minimal mock lacks translate_romanized_to_english: try devanagari_nllb.
                 route = "devanagari_nllb"
             else:
                 direct_en, ollama_online = direct_res
                 if not ollama_online:
+                    conv = convert_romanized_to_devanagari(cleaned, initial_det.language)
+                    if (
+                        self.romanized_route == "phonetic_hybrid"
+                        and not conv.has_suspicious_oov
+                        and conv.recognized_ratio >= 0.65
+                    ):
+                        off_en, off_chrf, _ = self._verify_deva_translation_to_en(
+                            cleaned,
+                            conv.devanagari_text,
+                            initial_det.language,
+                            unknown_lower_tokens={t.lower() for t in conv.unknown_tokens},
+                        )
+                        if off_en is not None:
+                            return _RomanizedResolution(
+                                effective_text=cleaned,
+                                detection=initial_det,
+                                seg_pairs=list(initial_pairs),
+                                converted_text=conv.devanagari_text,
+                                converted_note=ROMANIZED_CONVERTED_NOTE,
+                                direct_english_text=off_en,
+                                needs_clarification=False,
+                                clarification_reason=None,
+                                ollama_offline=True,
+                                warnings=[offline_warn],
+                                precomputed_chrf=off_chrf,
+                            )
                     return _RomanizedResolution(
                         effective_text=cleaned,
                         detection=initial_det,
@@ -968,7 +1190,7 @@ class BhashaSetuPipeline:
                         converted_note = ROMANIZED_CONVERTED_NOTE
 
                 if direct_en:
-                    abstain, updated_conv = self._should_abstain_romanized_direct(
+                    abstain, updated_conv, recovered_en, rec_chrf = self._should_abstain_romanized_direct(
                         cleaned, initial_det, direct_en, converted_display
                     )
                     if abstain:
@@ -985,25 +1207,47 @@ class BhashaSetuPipeline:
                             ollama_offline=False,
                             warnings=[reason],
                         )
-                    base_warnings = [
-                        w
-                        for w in initial_det.warnings
-                        if "expects Devanagari script" not in w
-                    ]
+                    final_en = recovered_en or direct_en
+                    final_conv = updated_conv if recovered_en else converted_display
+                    final_note = ROMANIZED_CONVERTED_NOTE if final_conv else converted_note
                     return _RomanizedResolution(
                         effective_text=cleaned,
                         detection=initial_det,
                         seg_pairs=list(initial_pairs),
-                        converted_text=converted_display,
-                        converted_note=converted_note,
-                        direct_english_text=direct_en,
+                        converted_text=final_conv,
+                        converted_note=final_note,
+                        direct_english_text=final_en,
                         needs_clarification=False,
                         clarification_reason=None,
                         ollama_offline=False,
                         warnings=base_warnings,
+                        precomputed_chrf=rec_chrf,
                     )
 
-                # If direct English returned UNCLEAR/empty while hybrid produced reliable Devanagari, verify overlap first.
+                # If direct English returned UNCLEAR/empty, recover via phonetic Devanagari or hybrid transliteration.
+                conv = convert_romanized_to_devanagari(cleaned, initial_det.language)
+                if not conv.has_suspicious_oov and conv.recognized_ratio >= 0.70:
+                    rec_en, rec_chrf, _ = self._verify_deva_translation_to_en(
+                        cleaned,
+                        conv.devanagari_text,
+                        initial_det.language,
+                        unknown_lower_tokens={t.lower() for t in conv.unknown_tokens},
+                    )
+                    if rec_en is not None:
+                        return _RomanizedResolution(
+                            effective_text=cleaned,
+                            detection=initial_det,
+                            seg_pairs=list(initial_pairs),
+                            converted_text=conv.devanagari_text,
+                            converted_note=ROMANIZED_CONVERTED_NOTE,
+                            direct_english_text=rec_en,
+                            needs_clarification=False,
+                            clarification_reason=None,
+                            ollama_offline=False,
+                            warnings=base_warnings,
+                            precomputed_chrf=rec_chrf,
+                        )
+
                 if converted_display:
                     ratio, matched, total = _romanized_semantic_overlap(cleaned, converted_display)
                     if total < 2 or (matched >= 1 and ratio >= 0.4):
@@ -1201,12 +1445,19 @@ class BhashaSetuPipeline:
                 if target_lang == "en":
                     translated_text = direct_en
                     confidence, back_chrf, q_warns = self._score_direct_english(
-                        cleaned, detected_lang, direct_en, converted_text
+                        cleaned,
+                        detected_lang,
+                        direct_en,
+                        converted_text,
+                        precomputed_chrf=res.precomputed_chrf,
                     )
                     warnings.extend(q_warns)
                 else:
                     translated_text, raw_badge, back_chrf, t_warns = self._translate_and_score(
-                        direct_en, "en", target_lang
+                        direct_en,
+                        "en",
+                        target_lang,
+                        allow_beam_retry=False,
                     )
                     confidence, back_chrf, q_warns = self._finalize_romanized_quality(
                         cleaned,
@@ -1382,7 +1633,11 @@ class BhashaSetuPipeline:
         if res.direct_english_text is not None:
             english_text = res.direct_english_text
             en_confidence, en_chrf, en_warnings = self._score_direct_english(
-                cleaned, detection.language, english_text, res.converted_text
+                cleaned,
+                detection.language,
+                english_text,
+                res.converted_text,
+                precomputed_chrf=res.precomputed_chrf,
             )
             warnings.extend(en_warnings)
             translate_to_en_ms = round(resolve_ms, 2)
@@ -1393,11 +1648,21 @@ class BhashaSetuPipeline:
                 owner_confidence = en_confidence
                 owner_chrf = en_chrf
                 translate_to_owner_ms = 0.0
+            elif (
+                owner_language == detection.language
+                and res.converted_text is not None
+                and not detection.is_mixed
+            ):
+                owner_text = res.converted_text
+                owner_confidence = _cap_romanized_confidence(en_confidence, content_ok=True)
+                owner_chrf = en_chrf
+                translate_to_owner_ms = 0.0
             else:
                 owner_text, raw_badge, raw_chrf, own_warnings = self._translate_and_score(
                     english_text,
                     "en",
                     owner_language,
+                    allow_beam_retry=False,
                 )
                 owner_confidence, owner_chrf, cap_warnings = self._finalize_romanized_quality(
                     cleaned,
@@ -1670,7 +1935,7 @@ class BhashaSetuPipeline:
             output.detection.is_romanized
             and not output.needs_clarification
             and not is_trivial_ack
-            and self.romanized_route in ("direct_english", "hybrid")
+            and self.romanized_route in ("phonetic_hybrid", "direct_english", "hybrid")
         ):
             if new_owner_language == "en":
                 owner_text = output.english_text
@@ -1679,6 +1944,7 @@ class BhashaSetuPipeline:
                     output.detection.language,
                     output.english_text,
                     output.converted_text,
+                    precomputed_chrf=output.back_translation_chrf,
                 )
                 warnings.extend(own_warnings)
                 translate_to_owner_ms = 0.0
@@ -1687,6 +1953,7 @@ class BhashaSetuPipeline:
                     output.english_text,
                     "en",
                     new_owner_language,
+                    allow_beam_retry=False,
                 )
                 new_confidence, new_chrf, cap_warnings = self._finalize_romanized_quality(
                     output.original_text,
@@ -1967,6 +2234,17 @@ class BhashaSetuPipeline:
             for wrong, right in MARATHI_POST_EDIT_MAP.items():
                 if wrong in updated:
                     updated = updated.replace(wrong, right)
+            updated = re.sub(
+                r"\b(दुकान|कार्यालय)([^\n?!।]{0,120}?)\bखुली\s+आहे",
+                r"\1\2खुले आहे",
+                updated,
+            )
+            if "मी" in updated and not re.search(r"\b(?:आम्ही|आपण)\b", updated):
+                updated = re.sub(
+                    r"(?:^|(?<=[\s,]))मी(?=[\s,])([^.?!।\n]{0,55}?)\s+तपासू(?=\s+(?:आणि|व)\s+[^.?!।\n]{0,40}?(?:करीन|कळवीन|सांगेन|पाठवीन|पाहीन|बघेन|देईन|येईन)|(?=[.।\n]))",
+                    r"मी\1 तपासीन",
+                    updated,
+                )
             updated = _MARATHI_EYELASH_ZWJ_RE.sub("\u0931\u094D\u092F", updated)
             updated = _MARATHI_EYELASH_OBLIQUE_RE.sub("\u0931\u094D\u092F", updated)
             updated = _MARATHI_SPLIT_SUFFIX_RE.sub("", updated)
