@@ -40,7 +40,7 @@ from core.text_prep import (
 
 logger = logging.getLogger(__name__)
 
-_NLLB_SUB_BATCH_SIZE = 4
+_NLLB_SUB_BATCH_SIZE = 6
 _MAX_TRUNCATION_RETRY_DEPTH = 2
 _INDIC_CLOCK_PLACEHOLDER_RE = re.compile(
     r"\bXZ(\d+)Q(?=\s+(?:बजे|वाजता)(?=$|\s|[.,!?;:\u0964]))",
@@ -58,6 +58,7 @@ _KEEP_MASKED_ENTITY_RE = re.compile(
     r"|[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002300-\U000023FF\U0001F1E6-\U0001F1FF]"
     r"(?:[\uFE0F\U0001F3FB-\U0001F3FF]|\u200D[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002300-\U000023FF])*"
     r"|(?:\+\d{1,3}[\s.-]?)(?:\(?\d{2,5}\)?[\s.-]?)?\d{3,5}(?:[\s.-]?\d{3,6})+|\d{2,5}-\d{3,8}(?:-\d{2,5})?|\d{10,13}"
+    r"|(?:₹|\$|€|£)\s*\d+(?:,\d+)*(?:\.\d+)?|\b(?:Rs\.?|INR|USD|EUR)\s*\d+(?:,\d+)*(?:\.\d+)?|\b\d+(?:,\d+)*(?:\.\d+)?\s*(?:₹|Rs\.?|(?:INR|USD|EUR)\b)"
     r")$",
     re.UNICODE | re.IGNORECASE,
 )
@@ -163,6 +164,19 @@ def _numeric_entity_survived(entity: str, restored_text: str) -> bool:
     for hm, mr_word in _HALF_PAST_MR_EQUIV.items():
         if hm in compact_entity and mr_word in compact_restored:
             return True
+
+    # Accept o'clock forms where NLLB drops ':00' (e.g., '10:00 AM' -> 'सकाळी १०' or 'दस बजे').
+    oclock_match = re.fullmatch(
+        r"(\d{1,2}):00(?:\s*(?:a\.?m\.?|p\.?m\.?))?",
+        compact_entity,
+    )
+    if oclock_match:
+        hr_key = str(int(oclock_match.group(1)))
+        if re.search(rf"(?<!\d){re.escape(hr_key)}(?!\d)", compact_restored):
+            return True
+        for word in _NUMBER_WORD_EQUIV.get(hr_key, ()):
+            if word in compact_restored:
+                return True
 
     # Accept translated number words for standalone 1..12 clock/count numerals.
     if len(digit_groups) == 1 and re.fullmatch(r"\d{1,2}", digit_groups[0]):

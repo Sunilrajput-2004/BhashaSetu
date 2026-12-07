@@ -76,8 +76,8 @@ OLLAMA_TIMEOUT_SECONDS: Final[float] = float(
     os.getenv("BHASHASETU_OLLAMA_TIMEOUT", "120.0")
 )
 OLLAMA_KEEP_ALIVE: Final[str] = os.getenv("BHASHASETU_OLLAMA_KEEP_ALIVE", "30m")
-OLLAMA_NUM_CTX: Final[int] = int(os.getenv("BHASHASETU_OLLAMA_NUM_CTX", "2048"))
-OLLAMA_NUM_PREDICT: Final[int] = int(os.getenv("BHASHASETU_OLLAMA_NUM_PREDICT", "260"))
+OLLAMA_NUM_CTX: Final[int] = int(os.getenv("BHASHASETU_OLLAMA_NUM_CTX", "1536"))
+OLLAMA_NUM_PREDICT: Final[int] = int(os.getenv("BHASHASETU_OLLAMA_NUM_PREDICT", "220"))
 OLLAMA_TEMPERATURE: Final[float] = float(
     os.getenv("BHASHASETU_OLLAMA_TEMPERATURE", "0.0")
 )
@@ -124,6 +124,12 @@ MARATHI_POST_EDIT_MAP: Final[dict[str, str]] = {
     "पहा आमचे तास:": "आमच्या दुकानाची वेळ:",
     "पहा आमचे तास": "आमच्या दुकानाची वेळ",
     "आमचे तास": "आमची वेळ",
+    "माझा वेळापत्रक": "माझे वेळापत्रक",
+    "तुमचा वेळापत्रक": "तुमचे वेळापत्रक",
+    "चेक करेन": "तपासीन",
+    "चेक करीन": "तपासीन",
+    "अपडेट करेन": "माहिती देईन",
+    "अपडेट करीन": "माहिती देईन",
 }
 
 # Post-processing replacements applied only when target language is Hindi ("hi")

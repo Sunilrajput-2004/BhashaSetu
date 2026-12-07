@@ -968,14 +968,14 @@ def test_phonetic_hybrid_romanized_marathi_translation_and_safe_abstention(
         llm_client=llm,  # type: ignore[arg-type]
     )
 
-    # Clear Romanized Marathi translates via NLLB without invoking redundant Ollama calls.
+    # Clear Romanized Marathi translates via NLLB with proper speaker perspective (no Ollama calls).
     res = pipe.translate_text(
         "Mala udya sakali 10 vajta bhetayla jamel ka?",
         source_lang="auto",
         target_lang="en",
     )
     assert res.needs_clarification is False
-    assert res.translated_text == "Can you meet me at 10 a.m. tomorrow morning?"
+    assert res.translated_text == "Would I be able to meet you at 10 a.m. tomorrow morning?"
     assert res.translation_confidence in ("Medium", "Low")
     assert len(llm.direct_en_calls) == 0
     assert len(llm.translit_calls) == 0
@@ -1024,3 +1024,250 @@ def test_marathi_natural_grammar_agreement_and_dotted_decimal_time() -> None:
     assert BhashaSetuPipeline._post_process_output("ही खिडकी खुली आहे.", "mr") == "ही खिडकी खुली आहे."
     assert BhashaSetuPipeline._post_process_output("आम्ही लवकरच तपासू.", "mr") == "आम्ही लवकरच तपासू."
     assert BhashaSetuPipeline._post_process_output("मी तपासू का?", "mr") == "मी तपासू का?"
+
+
+def test_explicit_source_romanized_and_direct_indic_no_double_pivot(
+    detector: LanguageDetector,
+) -> None:
+    def direct_indic_tr(text: str, src: LanguageCode, tgt: LanguageCode) -> str:
+        if src == "mr" and tgt == "en" and "भेटायला जमेल" in text:
+            return "Can you meet me at 10 a.m. tomorrow morning?"
+        if src == "en" and tgt == "mr" and "10 a.m." in text:
+            return "तुम्ही मला उद्या सकाळी १० वाजता भेटू शकता का?"
+        if src == "mr" and tgt == "hi" and "भेटायला जमेल" in text:
+            return "क्या आप मुझे कल सुबह 10 बजे मिल सकते हैं?"
+        if src == "hi" and tgt == "mr" and "कल सुबह 10 बजे" in text:
+            return "मला उद्या सकाळी 10 वाजता भेटायला जमेल का?"
+        if src == "en" and tgt == "hi":
+            if "meet me" in text.lower():
+                raise AssertionError("Should translate converted Devanagari mr->hi directly, not pivot through English")
+            return f"HI({text})"
+        return text
+
+    llm = SpyLLMClient()
+    tr = FakeTranslator(fn=direct_indic_tr)
+    pipe = BhashaSetuPipeline(
+        detector=detector,
+        translator=tr,
+        llm_client=llm,  # type: ignore[arg-type]
+    )
+
+    # Explicit Source: Marathi + Target: Hindi converts Romanized first and translates mr->hi directly.
+    res_hi = pipe.translate_text(
+        "Mala udya sakali 10 vajta bhetayla jamel ka?",
+        source_lang="mr",
+        target_lang="hi",
+    )
+    assert res_hi.needs_clarification is False
+    assert res_hi.is_romanized is True
+    assert res_hi.converted_text == "मला उद्या सकाळी 10 वाजता भेटायला जमेल का?"
+    assert res_hi.translated_text == "क्या मैं आपसे कल सुबह 10 बजे मिल सकता हूँ?"
+    assert res_hi.translation_confidence == "Medium"
+    assert any(c[1] == "mr" and c[2] == "hi" for c in tr.single_calls)
+    assert not any(c[1] == "en" and c[2] == "hi" for c in tr.single_calls)
+
+    # Romanized Marathi -> Marathi uses direct Devanagari conversion (not skipped raw Latin, not en->mr).
+    res_mr = pipe.translate_text(
+        "Mala udya sakali 10 vajta bhetayla jamel ka?",
+        source_lang="mr",
+        target_lang="mr",
+    )
+    assert res_mr.skipped is False
+    assert res_mr.is_romanized is True
+    assert res_mr.translated_text == "मला उद्या सकाळी 10 वाजता भेटायला जमेल का?"
+    assert res_mr.translation_confidence == "Medium"
+
+    # Switching live owner language clears stale chrF warnings and translates mr->hi directly.
+    out_en = pipe.analyze_message(
+        message="Mala udya sakali 10 vajta bhetayla jamel ka?",
+        owner_language="en",
+        owner_name="",
+        preferred_tone="Friendly",
+        faq_text="",
+    )
+    out_with_stale = out_en.model_copy(
+        update={
+            "warnings": [
+                *out_en.warnings,
+                "Low translation confidence (round-trip chrF 12.0); please verify.",
+            ]
+        }
+    )
+    switched_hi = pipe.retranslate_for_owner_language(out_with_stale, new_owner_language="hi")
+    assert switched_hi.owner_text == "क्या मैं आपसे कल सुबह 10 बजे मिल सकता हूँ?"
+    assert not any("chrF 12.0" in w for w in switched_hi.warnings)
+    switched_mr = pipe.retranslate_for_owner_language(switched_hi, new_owner_language="mr")
+    assert switched_mr.owner_text == "मला उद्या सकाळी 10 वाजता भेटायला जमेल का?"
+
+
+def test_unchanged_and_wrong_script_outputs_never_get_high_confidence(
+    detector: LanguageDetector,
+) -> None:
+    def broken_tr(text: str, src: LanguageCode, tgt: LanguageCode) -> str:
+        if "partially" in text.lower() and tgt == "mr":
+            return "जसे की Qwert zxcvbn."
+        if "partially" in text.lower() and tgt == "en":
+            return text
+        return text
+
+    pipe = BhashaSetuPipeline(
+        detector=detector,
+        translator=FakeTranslator(fn=broken_tr),
+        llm_client=SpyLLMClient(),  # type: ignore[arg-type]
+    )
+
+    echoed = pipe.translate_text("Asdfgh qwert zxcvbn.", source_lang="mr", target_lang="hi")
+    assert echoed.translation_confidence == "Low"
+    assert echoed.back_translation_chrf is None
+    assert any("unchanged" in w.lower() or "verify" in w.lower() for w in echoed.warnings)
+
+    partial = pipe.translate_text("partially Qwert zxcvbn.", source_lang="en", target_lang="mr")
+    assert partial.translation_confidence == "Low"
+    assert partial.back_translation_chrf is None
+    assert any("could not be translated" in w.lower() for w in partial.warnings)
+
+
+def test_inline_devanagari_in_english_sentence_is_normalized(
+    detector: LanguageDetector,
+) -> None:
+    def inline_tr(text: str, src: LanguageCode, tgt: LanguageCode) -> str:
+        if text.strip() == "पुणे" and tgt == "en":
+            return "Pune"
+        return text
+
+    pipe = BhashaSetuPipeline(
+        detector=detector,
+        translator=FakeTranslator(fn=inline_tr),
+        llm_client=SpyLLMClient(),  # type: ignore[arg-type]
+    )
+    res = pipe.translate_text("I am going to पुणे tomorrow at 5 PM.", source_lang="auto", target_lang="en")
+    assert res.translated_text == "I am going to Pune tomorrow at 5 PM."
+    assert res.skipped is False
+    assert res.translation_confidence == "Medium"
+
+
+def test_marathi_perspective_preservation_and_swap_repair(
+    detector: LanguageDetector,
+) -> None:
+    from core.pipeline import _disambiguate_marathi_perspective, _repair_perspective_swap
+
+    # Interpersonal dative 1st-person modal clarifies implicit 'तुम्हाला' without hardcoding a single sentence.
+    assert (
+        _disambiguate_marathi_perspective("मला उद्या सकाळी 10 वाजता भेटायला जमेल का?")
+        == "मला उद्या सकाळी 10 वाजता तुम्हाला भेटायला जमेल का?"
+    )
+    assert (
+        _disambiguate_marathi_perspective("आम्हाला उद्या सकाळी 10 वाजता भेटायला जमेल का?")
+        == "आम्हाला उद्या सकाळी 10 वाजता तुम्हाला भेटायला जमेल का?"
+    )
+    # 2nd-person source sentences must stay untouched.
+    unchanged_2p = "तुम्ही मला या उत्पादनाची किंमत सांगू शकता का?"
+    assert _disambiguate_marathi_perspective(unchanged_2p) == unchanged_2p
+    assert (
+        _repair_perspective_swap(unchanged_2p, "Can you tell me the price?", "mr", "en")
+        == "Can you tell me the price?"
+    )
+    # Perspective guard flips accidental 'you -> me' outputs back to 'I/we -> you'.
+    assert (
+        _repair_perspective_swap(
+            "मला उद्या सकाळी 10 वाजता भेटायला जमेल का?",
+            "Can you meet me at 10 a.m. tomorrow morning?",
+            "mr",
+            "en",
+        )
+        == "Would I be able to meet you at 10 a.m. tomorrow morning?"
+    )
+    assert (
+        _repair_perspective_swap(
+            "मला उद्या सकाळी 10 वाजता भेटायला जमेल का?",
+            "क्या आप मुझे कल सुबह 10 बजे मिल सकते हैं?",
+            "mr",
+            "hi",
+        )
+        == "क्या मैं आपसे कल सुबह 10 बजे मिल सकता हूँ?"
+    )
+
+
+def test_marathi_and_hindi_naturalness_reply_agreement() -> None:
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "नमस्कार! मी उद्या सकाळी १० वाजता चेक करेन.",
+            "mr",
+        )
+        == "नमस्कार! मी उद्या सकाळी १० वाजता तपासीन."
+    )
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "मी उद्या सकाळी १० वाजता उपलब्धता तपासेल आणि लवकरच तुम्हाला कळवा.",
+            "mr",
+        )
+        == "मी उद्या सकाळी १० वाजता उपलब्धता तपासीन आणि लवकरच तुम्हाला कळवीन."
+    )
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "धन्यवाद. मी उद्या सकाळी १० वाजता तपासा आणि तुम्हाला लवकरच कळवीन.",
+            "mr",
+        )
+        == "धन्यवाद. मी उद्या सकाळी १० वाजता तपासीन आणि तुम्हाला लवकरच कळवीन."
+    )
+    # Multi-sentence input with 'आम्ही' in another sentence must still fix 'मी ... तपासेल' + 'माझा वेळापत्रक'.
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "नमस्कार! मी उद्या सकाळी १० वाजता माझा वेळापत्रक तपासेल. आणि लवकरच आम्ही ठरवू.",
+            "mr",
+        )
+        == "नमस्कार! मी उद्या सकाळी १० वाजता माझे वेळापत्रक तपासीन. आणि लवकरच आम्ही ठरवू."
+    )
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "कृपया प्रतीक्षा करा; मी उद्या सकाळी १० वाजता माझी उपलब्धता तपासेल.",
+            "mr",
+        )
+        == "कृपया प्रतीक्षा करा; मी उद्या सकाळी १० वाजता माझी उपलब्धता तपासीन."
+    )
+    # Preserve valid 2nd-person, 1st-plural, and question sentences intact.
+    assert BhashaSetuPipeline._post_process_output("तुम्ही तपासा आणि कळवा.", "mr") == "तुम्ही तपासा आणि कळवा."
+    assert BhashaSetuPipeline._post_process_output("मी तपासू का?", "mr") == "मी तपासू का?"
+
+    norm = BhashaSetuPipeline._normalize_for_translation(
+        "I will check whether 10 AM tomorrow works and get back to you soon."
+    )
+    assert "is available" in norm
+    assert "reply to you" in norm
+
+
+def test_romanized_product_loanwords_and_hindi_direct_nllb(
+    detector: LanguageDetector,
+) -> None:
+    from core.romanized import convert_romanized_to_devanagari
+
+    conv_prod = convert_romanized_to_devanagari("Tumhi mala product chi price sangu shakta ka?", "mr")
+    assert conv_prod.devanagari_text == "तुम्ही मला product ची price सांगू शकता का?"
+    assert conv_prod.recognized_ratio == 1.0
+    assert conv_prod.unknown_tokens == []
+
+    conv_late = convert_romanized_to_devanagari("Mi aaj thoda ushira yenar aahe.", "mr")
+    assert conv_late.devanagari_text == "मी आज थोडा उशिरा येणार आहे."
+    assert conv_late.recognized_ratio == 1.0
+
+    conv_hi = convert_romanized_to_devanagari("Mujhe aapse kuch zaroori baat karni hai.", "hi")
+    assert conv_hi.devanagari_text == "मुझे आपसे कुछ ज़रूरी बात करनी है."
+    assert conv_hi.recognized_ratio == 1.0
+
+    def hi_tr(text: str, src: LanguageCode, tgt: LanguageCode) -> str:
+        if src == "hi" and tgt == "en":
+            return "When can you come tomorrow?"
+        if src == "en" and tgt == "hi":
+            return "आप कल कब आ सकते हो?"
+        return text
+
+    llm = SpyLLMClient()
+    pipe = BhashaSetuPipeline(
+        detector=detector,
+        translator=FakeTranslator(fn=hi_tr),
+        llm_client=llm,  # type: ignore[arg-type]
+    )
+    res_hi = pipe.translate_text("Aap kal kab aa sakte ho?", source_lang="auto", target_lang="en")
+    assert res_hi.needs_clarification is False
+    assert res_hi.translated_text == "When can you come tomorrow?"
+    assert len(llm.direct_en_calls) == 0

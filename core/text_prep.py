@@ -56,7 +56,9 @@ _NON_NAME_TITLE_WORDS: Final[frozenset[str]] = frozenset(
 )
 
 _BULLET_PREFIX_RE = re.compile(r"^(\s*(?:[-*•●◦▪]|\d+[.)])\s+)(.*)$")
-_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.?!\u0964])\s+")
+_SENTENCE_BOUNDARY_RE = re.compile(
+    r"(?<=[.?!\u0964])(?<!\bRs\.)(?<!\brs\.)(?<!\bNo\.)(?<!\bno\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bMrs\.)(?<!\bDr\.)(?<!\bSt\.)\s+"
+)
 _SOFT_CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[,;:\u2014\u2013])\s+")
 _CONJUNCTION_SPLIT_RE = re.compile(
     r"\s+(?=(?:and|but|so|because|however|therefore|while|although|किंवा|आणि|पण|कारण|और|लेकिन|क्योंकि|इसलिए)\s+)",

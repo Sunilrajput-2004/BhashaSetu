@@ -436,3 +436,24 @@ def test_contextual_entity_release_preserves_names_dates_times_and_avoids_xz_lea
     call_out = translator.translate("उद्या दुपारी 3 वाजता call करू का?", "mr", "en")
     assert call_out == "Can I call you tomorrow at 3pm?"
     assert "(3)" not in call_out
+
+    # Abbreviations ('Rs.', 'No.') do not split sentences mid-clause, and currency values stay protected.
+    currency_plans = split_into_chunks(
+        "Order XZ0Q for Rs. 1500 arrives at Shop No. 4 tomorrow.",
+        max_tokens=120,
+        count_tokens=estimate_token_count,
+    )
+    assert len(currency_plans) == 1
+    assert currency_plans[0].chunks == ["Order XZ0Q for Rs. 1500 arrives at Shop No. 4 tomorrow."]
+    seen_chunks.clear()
+    cur_out = translator.translate("Order #ORD-4052 for Rs. 1500 will arrive on 18/12/2026.", "en", "hi")
+    assert "#ORD-4052" in cur_out
+    assert "Rs. 1500" in cur_out
+    assert any("XZ1Q" in c for c in seen_chunks)
+
+    # Whole-hour clock times whose ':00' NLLB drops (e.g. '10:00 AM' -> 'सकाळी १०') must not append '(10:00 AM)'.
+    from core.translate import _numeric_entity_survived
+
+    assert _numeric_entity_survived("10:00 AM", "आज सकाळी १० ते संध्याकाळी ६ वाजेपर्यंत कार्यालय खुले आहे.") is True
+    assert _numeric_entity_survived("6:00 PM", "आज सकाळी १० ते संध्याकाळी ६ वाजेपर्यंत कार्यालय खुले आहे.") is True
+    assert _numeric_entity_survived("10:30 AM", "आज सकाळी १० वाजेपर्यंत कार्यालय खुले आहे.") is False

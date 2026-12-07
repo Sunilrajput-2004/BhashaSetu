@@ -99,27 +99,20 @@ _FOLLOWUP_ANAPHORA_TOKENS: Final[frozenset[str]] = frozenset(
 )
 _FOLLOWUP_PHRASES: tuple[str, ...] = ("what about", "how about", "same time", "and tomorrow")
 
-_SYSTEM_PROMPT = """You ARE the recipient replying personally to the sender, NOT an AI assistant.
-Return ONLY a valid single-line JSON object with exact keys: intent, sentiment, urgency, formal_reply, friendly_reply, short_reply.
-Valid intent values: greeting, meeting_request, help_request, general_inquiry, complaint, thanks, acknowledgement.
-Valid sentiment values: positive, neutral, negative.
-Valid urgency values: low, medium, high.
+_SYSTEM_PROMPT = """You ARE the recipient replying personally to the sender.
+Return ONLY valid single-line JSON with exact keys: intent, sentiment, urgency, formal_reply, friendly_reply, short_reply.
+Valid intent: greeting, meeting_request, help_request, general_inquiry, complaint, thanks, acknowledgement.
+Valid sentiment: positive, neutral, negative. Valid urgency: low, medium, high.
 
-Strict Rules:
-1. ENGLISH & GRAMMAR: Write formal_reply, friendly_reply, and short_reply strictly in plain, complete ASCII English sentences (every sentence must have an explicit subject like "I", "We", "Please", "You", or "Hello"; zero Hindi/Marathi Devanagari script). NEVER start with subjectless fragments ("Checking now,", "Confirming,", "Will reply", "Glad to help!") or idioms ("on hand", "works for me", "feel free", "get back to you"). Write "I will reply to you" or "I will let you know" instead of "get back to you". Always write as the recipient ("I", "my", "we") addressing the sender ("you", "your").
-2. ROLE & INTENT ACCURACY: "Msg" is written TO you by the sender. Directly answer the sender's actual request or question; never reverse roles:
-   - If the sender asks for YOUR fee, status, timing, or address/contact number, NEVER say you lack "your" details and NEVER ask the sender to provide them. Say you do not have the updated details right here and will check and share them with the sender shortly.
-3. ZERO FABRICATION: Rely ONLY on "Known facts" when provided. When "No personal notes provided", or when "Known facts" does not cover a question:
-   - NEVER claim an office, shop, or service is open or closed today.
-   - NEVER invent timings, hours, fees, prices, discounts, addresses, or dates.
-   - NEVER confirm, book, or promise to schedule bookings/appointments/visits ("I am free", "I will book it", "schedule your appointment", "confirm your appointment"); instead offer to check availability for the requested date/time and reply soon.
-   - If notes say a day is Closed, NEVER claim it is open on that day.
-4. DISTINCT TONES: All three replies MUST be meaningfully different in wording and length:
-   - formal_reply: Polite, respectful complete sentence(s) without contractions (12-26 words).
-   - friendly_reply: Warm, approachable greeting and clear reassurance phrased differently from formal_reply (10-22 words).
-   - short_reply: Brief, complete direct sentence strictly shorter than formal_reply and friendly_reply (5-12 words).
-5. THANKS & GREETINGS: For thanks or greetings, reply warmly using complete sentences ("You are very welcome. It was a pleasure to help you.") without unnecessary follow-up questions.
-6. INTENT CHOICE & TOMORROW NOTE: Questions about office status, timings, fees, or details are "general_inquiry"; scheduling calls/visits/appointments is "meeting_request". When a Tomorrow note is present, say "tomorrow" and never guess another weekday."""
+Rules:
+1. ENGLISH: Write replies in plain complete ASCII English sentences with explicit subjects ("I", "We", "Please", "Hello"). Never use fragments ("Checking...", "; let you know"), "get back to you", "update you", or "works for me"; write "reply to you", "let you know", or "is available". Address the sender as "you"/"your".
+2. ROLES: "Msg" is addressed TO you. Never ask the sender for YOUR fee, timing, status, or address/contact number; say you will check and share details shortly.
+3. TRUTH: Use ONLY "Known facts" when provided. Otherwise NEVER state open/closed status, timings, fees, addresses, or dates, NEVER confirm/book/schedule appointments, and NEVER contradict Closed-day notes; offer to check and inform soon.
+4. TONES: Make all three meaningfully distinct:
+   - formal_reply: Polite complete sentence(s), no contractions (12-24 words).
+   - friendly_reply: Warm greeting ("Hello!"/"Hi!") and reassuring phrasing (10-20 words).
+   - short_reply: Brief complete sentence strictly shorter than both (5-10 words).
+5. THANKS/GREETING: Reply warmly in complete sentences. Questions about status/fees/hours are "general_inquiry"; calls/visits/meetings are "meeting_request". Keep "tomorrow" when Tomorrow note appears."""
 
 _FEW_SHOT_MESSAGES: tuple[dict[str, str], ...] = (
     {
@@ -138,14 +131,9 @@ _FEW_SHOT_MESSAGES: tuple[dict[str, str], ...] = (
                 "intent": "general_inquiry",
                 "sentiment": "neutral",
                 "urgency": "low",
-                "formal_reply": (
-                    "Thank you for asking. I do not have today's office status right now, "
-                    "so please wait while I check and reply shortly."
-                ),
-                "friendly_reply": (
-                    "Hello! I will check whether the office is open today and let you know soon."
-                ),
-                "short_reply": "Please wait; I will confirm today's office status soon.",
+                "formal_reply": "Thank you for asking. I do not have today's office status yet, so please wait while I check and reply to you shortly.",
+                "friendly_reply": "Hello! I will check whether the office is open today and let you know soon.",
+                "short_reply": "Please wait; I will check office status soon.",
             },
             separators=(",", ":"),
         ),
@@ -166,13 +154,8 @@ _FEW_SHOT_MESSAGES: tuple[dict[str, str], ...] = (
                 "intent": "general_inquiry",
                 "sentiment": "neutral",
                 "urgency": "low",
-                "formal_reply": (
-                    "Thank you for your inquiry. Weekday morning sessions are open, "
-                    "and we remain closed on public holidays."
-                ),
-                "friendly_reply": (
-                    "Hello! Yes, morning sessions are open on weekdays except public holidays."
-                ),
+                "formal_reply": "Thank you for your inquiry. Weekday morning sessions are open, except on public holidays.",
+                "friendly_reply": "Hello! Yes, morning sessions are open on weekdays except public holidays.",
                 "short_reply": "Yes, weekday morning sessions are open.",
             },
             separators=(",", ":"),
@@ -181,7 +164,7 @@ _FEW_SHOT_MESSAGES: tuple[dict[str, str], ...] = (
     {
         "role": "user",
         "content": (
-            "Today is Thursday, 03 Dec 2026. Tomorrow is Friday, 04 Dec 2026.\n"
+            "Today is Thursday, 03 Dec 2026. Tomorrow is Friday, 04 Dec 2026; say 'tomorrow' and do not guess another weekday.\n"
             "Tone: Friendly | Sender Lang: English\n"
             "No personal notes provided.\n"
             "Msg: How much is the course fee and can I book an appointment tomorrow at 4 PM?"
@@ -194,14 +177,9 @@ _FEW_SHOT_MESSAGES: tuple[dict[str, str], ...] = (
                 "intent": "meeting_request",
                 "sentiment": "neutral",
                 "urgency": "medium",
-                "formal_reply": (
-                    "Thank you for your inquiry. I will check the fee details and tomorrow's "
-                    "4 PM availability before confirming with you shortly."
-                ),
-                "friendly_reply": (
-                    "Hello! Please wait while I check the fee and whether tomorrow at 4 PM is available."
-                ),
-                "short_reply": "Please wait; I will check the fee and 4 PM availability soon.",
+                "formal_reply": "Thank you for asking. I will check the fee details and tomorrow's 4 PM availability before replying to you shortly.",
+                "friendly_reply": "Hello! Let me check the fee and whether tomorrow at 4 PM is available, and let you know soon.",
+                "short_reply": "Please wait; I will check the fee and 4 PM slot.",
             },
             separators=(",", ":"),
         ),
@@ -286,6 +264,9 @@ def _sanitize_owner_reply(reply: str) -> str:
         cleaned,
         flags=re.IGNORECASE,
     )
+    cleaned = re.sub(r"\bget\s+back\s+to\s+you\b", "reply to you", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r";\s*(?:and\s+)?(?:let|update)\s+you\s+know\b", "; I will let you know", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bupdate\s+you\b", "let you know", cleaned, flags=re.IGNORECASE)
     return cleaned or reply.strip()
 
 
@@ -432,6 +413,7 @@ _TIME_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _BARE_HOUR_PHRASE_RE = re.compile(r"\b(?:until|till|at|from|by)\s+(\d{1,2})(?::(\d{2}))?\b", re.IGNORECASE)
+_BARE_COLON_TIME_RE = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)")
 _CURRENCY_TOKEN_RE = re.compile(
     r"(?:₹|rs\.?|inr|\$|€)\s*(\d+(?:,\d+)*(?:\.\d+)?)|\b(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs\.?|inr)\b",
     re.IGNORECASE,
@@ -539,11 +521,15 @@ def _validate_semantic_and_grounding(
     has_notes = bool(relevant_notes.strip())
 
     allowed_times = _extract_normalized_times(f"{english_message}\n{relevant_notes}")
-    explicit_bare_hours = {
-        str(int(hr))
-        for hr in re.findall(r"\bat\s+(\d{1,2})\b", f"{english_message}\n{relevant_notes}", re.IGNORECASE)
+    combined_source = f"{english_message}\n{relevant_notes}"
+    explicit_bare_hm: set[tuple[int, str]] = {
+        (int(hr), mins or "00")
+        for hr, mins in _BARE_HOUR_PHRASE_RE.findall(combined_source)
+    } | {
+        (int(hr), mins)
+        for hr, mins in _BARE_COLON_TIME_RE.findall(combined_source)
     }
-    raw_nums = re.findall(r"\b\d+(?:\.\d+)?\b", f"{english_message}\n{relevant_notes}".replace(",", ""))
+    raw_nums = re.findall(r"\b\d+(?:\.\d+)?\b", combined_source.replace(",", ""))
     allowed_numbers = set(raw_nums)
     for num_tok in raw_nums:
         if num_tok.isdigit():
@@ -596,16 +582,16 @@ def _validate_semantic_and_grounding(
             opp_alt = f"{hr_int}{opp}" if m == "00" else opp_t
             in_explicit_times = norm_t in allowed_times or alt_t in allowed_times
             in_bare_hr = (
-                m == "00"
-                and str(hr_int) in explicit_bare_hours
+                (hr_int, m) in explicit_bare_hm
                 and opp_t not in allowed_times
                 and opp_alt not in allowed_times
             )
             if not (in_explicit_times or in_bare_hr):
                 issues.append(f"{label} invented unverified time(s): {alt_t}")
-        for hr, _mins in _BARE_HOUR_PHRASE_RE.findall(reply):
-            if str(int(hr)) not in allowed_numbers:
-                issues.append(f"{label} invented unverified hour '{hr}'")
+        for hr, mins in _BARE_HOUR_PHRASE_RE.findall(reply):
+            if str(int(hr)) not in allowed_numbers or (mins and mins not in allowed_numbers):
+                tok = f"{hr}:{mins}" if mins else hr
+                issues.append(f"{label} invented unverified hour '{tok}'")
         reply_currency = _extract_currency_numbers(reply)
         ungrounded_curr = reply_currency - allowed_currency - allowed_numbers
         if ungrounded_curr:
@@ -863,7 +849,7 @@ class OllamaLLMClient:
         """Check whether the local Ollama daemon responds and hosts the target model."""
         try:
             with self._get_client() as client:
-                response = client.get(f"{self.base_url}/api/tags", timeout=3.0)
+                response = client.get(f"{self.base_url}/api/tags", timeout=1.5)
                 response.raise_for_status()
                 models = response.json().get("models", [])
         except (httpx.HTTPError, ValueError) as exc:
@@ -877,13 +863,18 @@ class OllamaLLMClient:
         )
 
     def warm_up(self) -> bool:
-        """Pre-load the Ollama model with identical options so later requests never reload."""
+        """Pre-load the Ollama model and prime the system+few-shot KV-cache prefix."""
+        if not self.is_available():
+            logger.info("Ollama warm-up skipped (server or model unavailable).")
+            return False
         try:
             self._chat(
                 [
                     {"role": "system", "content": _SYSTEM_PROMPT},
-                    {"role": "user", "content": 'Reply with {"status":"ready"}.'},
-                ]
+                    *_FEW_SHOT_MESSAGES,
+                    {"role": "user", "content": "Tone: Friendly | Sender Lang: English\nNo personal notes provided.\nMsg: Hello"},
+                ],
+                max_tokens=24,
             )
             logger.info(
                 "Warmed up Ollama model %s (num_ctx=%d).",
@@ -1023,7 +1014,11 @@ class OllamaLLMClient:
         parts.append(f"Msg: {english_message}")
         return "\n".join(parts)
 
-    def _build_payload(self, messages: list[dict[str, str]]) -> dict[str, Any]:
+    def _build_payload(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
         """Build /api/chat payload with identical options across warm-up and chat calls."""
         return {
             "model": self.model_name,
@@ -1034,12 +1029,16 @@ class OllamaLLMClient:
             "options": {
                 "temperature": self.temperature,
                 "num_ctx": self.num_ctx,
-                "num_predict": self.num_predict,
+                "num_predict": max_tokens if max_tokens is not None else self.num_predict,
             },
         }
 
-    def _chat(self, messages: list[dict[str, str]]) -> str:
-        payload = self._build_payload(messages)
+    def _chat(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int | None = None,
+    ) -> str:
+        payload = self._build_payload(messages, max_tokens=max_tokens)
         with self._get_client() as client:
             response = client.post(f"{self.base_url}/api/chat", json=payload)
             response.raise_for_status()

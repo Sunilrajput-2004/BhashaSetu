@@ -640,3 +640,66 @@ def test_validation_rejects_unverified_scheduling_and_contact_role_reversal() ->
         "",
     )
     assert any("reversed roles" in issue for issue in reversal_issues)
+
+
+def test_bare_colon_time_and_offline_warm_up_short_circuit() -> None:
+    from core.llm import _validate_semantic_and_grounding
+
+    valid_hm = LLMAnalysis(
+        intent="meeting_request",
+        sentiment="neutral",
+        urgency="low",
+        formal_reply="Thank you for reaching out. I will check whether 10:30 AM works and confirm shortly.",
+        friendly_reply="Hi! Let me check if 10:30 AM is free and update you soon.",
+        short_reply="I will check 10:30 AM and confirm soon.",
+    )
+    assert (
+        _validate_semantic_and_grounding(
+            valid_hm,
+            "Can we meet at 10:30 tomorrow morning?",
+            "",
+        )
+        == []
+    )
+    invalid_hm = valid_hm.model_copy(
+        update={
+            "short_reply": "I will check 10:45 AM and confirm soon.",
+        }
+    )
+    issues = _validate_semantic_and_grounding(
+        invalid_hm,
+        "Can we meet at 10:30 tomorrow morning?",
+        "",
+    )
+    assert any("10:45am" in issue.lower() for issue in issues)
+
+    client = OllamaLLMClient()
+    called_chat = False
+
+    def fail_if_called(*args: object, **kwargs: object) -> str:
+        nonlocal called_chat
+        called_chat = True
+        return "{}"
+
+    client.is_available = lambda: False  # type: ignore[method-assign]
+    client._chat = fail_if_called  # type: ignore[method-assign]
+    assert client.warm_up() is False
+    assert called_chat is False
+
+    # Sanitizer repairs idioms and fragments before NLLB translation.
+    raw_frag = "Checking availability now, will check; let you know and get back to you."
+    cleaned_frag = _sanitize_owner_reply(raw_frag)
+    assert "get back to you" not in cleaned_frag.lower()
+    assert "; I will let you know" in cleaned_frag
+
+    # Online warm_up primes the system + few-shot KV-cache prefix with small max_tokens.
+    warm_calls: list[tuple[int, int | None]] = []
+
+    def capture_warm_chat(messages: list[dict[str, str]], max_tokens: int | None = None) -> str:
+        warm_calls.append((len(messages), max_tokens))
+        return "{}"
+
+    client.is_available = lambda: True  # type: ignore[method-assign]
+    client._chat = capture_warm_chat  # type: ignore[method-assign]
+    assert client.warm_up() is True
+    assert warm_calls and warm_calls[0][0] >= 7 and warm_calls[0][1] == 24

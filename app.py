@@ -1102,8 +1102,15 @@ with st.sidebar:
 # Live owner-language switching before header & tabs render
 _sync_live_owner_language(pipeline, owner_language)
 
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _cached_ollama_available(_llm_client: Any) -> bool:
+    """Poll Ollama availability cleanly at most once per 10s across rapid UI reruns."""
+    return bool(_llm_client.is_available())
+
+
 # --- Page Header ---
-ollama_ok = pipeline.llm_client.is_available()
+ollama_ok = _cached_ollama_available(pipeline.llm_client)
 st.markdown(
     page_header(
         title="BhashaSetu Workspace",
