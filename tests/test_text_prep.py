@@ -320,3 +320,44 @@ def test_nllb_prefers_local_cache_before_hub_fallback(monkeypatch: pytest.Monkey
     assert tok_calls[0].get("local_files_only") is True
     assert "local_files_only" not in tok_calls[1]
     assert "local_files_only" not in mod_calls[0]
+
+
+def test_indic_clock_hour_before_baje_or_wajta_avoids_invented_hour(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    translator = NLLBTranslator(
+        chunk_max_tokens=120,
+        tokenizer=_DummyTokenizer(),
+        model=_DummyModel(),
+    )
+    seen_inputs: list[str] = []
+
+    def fake_nllb(
+        texts: list[str],
+        source_lang: LanguageCode,
+        target_lang: LanguageCode,
+    ) -> list[str]:
+        seen_inputs.extend(texts)
+        return ["Can I book an appointment at 3:00 p.m.?" for _ in texts]
+
+    monkeypatch.setattr(translator, "_run_nllb_batch", fake_nllb)
+    translated = translator.translate(
+        "क्या मैं परसों दोपहर 3 बजे अपॉइंटमेंट ले सकता हूँ?",
+        "hi",
+        "en",
+    )
+    assert seen_inputs == ["क्या मैं परसों दोपहर 3 बजे अपॉइंटमेंट ले सकता हूँ?"]
+    assert translated == "Can I book an appointment at 3:00 p.m.?"
+    assert "(3)" not in translated
+
+    # If NLLB drops the released digit anyway, recovery restores it cleanly.
+    def drop_nllb(
+        texts: list[str],
+        source_lang: LanguageCode,
+        target_lang: LanguageCode,
+    ) -> list[str]:
+        return ["Will you meet tomorrow evening?"]
+
+    monkeypatch.setattr(translator, "_run_nllb_batch", drop_nllb)
+    recovered = translator.translate("क्या कल शाम 5 बजे मिल सकते हैं?", "hi", "en")
+    assert "(5)" in recovered

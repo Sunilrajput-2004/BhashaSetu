@@ -114,6 +114,13 @@ _CLARIFICATION_REPLY: Final[str] = (
     "Sorry, I could not understand your message clearly. Could you please rephrase it in "
     "Marathi, Hindi, or English script?"
 )
+_CLARIFICATION_FRIENDLY_REPLY: Final[str] = (
+    "Hi! I could not understand that clearly. Could you please write it again in "
+    "Marathi, Hindi, or simple English?"
+)
+_CLARIFICATION_SHORT_REPLY: Final[str] = (
+    "Please rephrase clearly in Marathi, Hindi, or English."
+)
 
 _DEVANAGARI_TO_ASCII_DIGITS: Final[dict[int, str]] = str.maketrans("०१२३४५६७८९", "0123456789")
 _NUMBER_WORD_MAP: Final[dict[str, str]] = {
@@ -311,6 +318,17 @@ def check_romanized_content_preserved(
         issues.append(f"missing name/place token(s): {', '.join(missing_names)}")
     if invented_names:
         issues.append(f"unmatched name/place token(s): {', '.join(invented_names)}")
+
+    orig_lower = original_text.lower()
+    if re.search(r"\budya\b", orig_lower) and not (
+        re.search(r"\btomorrow\b|\bnext\s+day\b|\budya\b", eng_lower_full)
+    ):
+        issues.append("missing temporal reference(s): udya")
+    if re.search(r"\baaj\b", orig_lower) and not (
+        re.search(r"\btoday\b|\btonight\b|\bthis\s+(?:morning|afternoon|evening)\b|\baaj\b", eng_lower_full)
+    ):
+        issues.append("missing temporal reference(s): aaj")
+
     return (len(issues) == 0), issues
 
 
@@ -503,8 +521,8 @@ def _build_clarification_analysis(
         sentiment="neutral",
         urgency="low",
         formal_reply=_CLARIFICATION_REPLY,
-        friendly_reply=_CLARIFICATION_REPLY,
-        short_reply=_CLARIFICATION_REPLY,
+        friendly_reply=_CLARIFICATION_FRIENDLY_REPLY,
+        short_reply=_CLARIFICATION_SHORT_REPLY,
         used_fallback=False,
         warning=warning_reason,
     )
@@ -841,6 +859,8 @@ class BhashaSetuPipeline:
         """Detect completely unrelated LLM guesses on Romanized Marathi/Hindi via NLLB cross-check."""
         if initial_det.language not in ("mr", "hi") or not direct_en.strip():
             return False, converted_display
+        if count_untranslated_indic_words(direct_en) >= 1:
+            return True, converted_display
         back_text, back_err = self._call_translator(direct_en, "en", initial_det.language)
         if back_err or not _DEVANAGARI_RE.search(back_text):
             return False, converted_display
@@ -868,6 +888,7 @@ class BhashaSetuPipeline:
         abstain = (
             (cross_deva_chrf < 28.0 and cross_en_chrf < 25.0)
             or (ratio <= 0.25 and cross_deva_chrf < 26.0)
+            or (not content_ok and cross_en_chrf < 45.0)
         )
         return abstain, cand if converted_display is not None else None
 
@@ -1960,6 +1981,51 @@ class BhashaSetuPipeline:
                 "खुशी होगी",
                 updated,
                 flags=re.MULTILINE,
+            )
+            # Enforce first-person singular verb agreement when "मैं" is the explicit clause subject.
+            updated = re.sub(
+                r"(?:^|(?<=[\s,]))मैं(?=[\s,])([^.?!।\n]{0,55}?)\s+(?:सकते\s+हैं|सकता\s+है)(?=$|[\s.?!।\n,])",
+                r"मैं\1 सकता हूँ",
+                updated,
+            )
+            _agreement_to_first_sg = {
+                "करेंगे": "करूंगा",
+                "करेगा": "करूंगा",
+                "बताएंगे": "बताऊंगा",
+                "बताएगा": "बताऊंगा",
+                "देखेंगे": "देखूंगा",
+                "देखेगा": "देखूंगा",
+                "पूछेंगे": "पूछूंगा",
+                "पूछेगा": "पूछूंगा",
+                "भेजेंगे": "भेजूंगा",
+                "भेजेगा": "भेजूंगा",
+                "जांचेंगे": "जांचूंगा",
+                "जांचेंगा": "जांचूंगा",
+                "जांचेगा": "जांचूंगा",
+                "जाँचेंगे": "जाँचूंगा",
+                "जाँचेगा": "जाँचूंगा",
+                "तपासेंगे": "तपासूंगा",
+                "तपासेगा": "तपासूंगा",
+                "दूंगा": "दूंगा",
+                "देगा": "दूंगा",
+                "लेगा": "लूंगा",
+                "सकेगा": "सकूँगा",
+            }
+            verb_alts = "|".join(sorted(_agreement_to_first_sg.keys(), key=len, reverse=True))
+            updated = re.sub(
+                rf"(?:^|(?<=[\s,]))मैं(?=[\s,])([^.?!।\n]{{0,55}}?)\s+({verb_alts})(?=$|[\s.?!।\n,])",
+                lambda m: f"मैं{m.group(1)} {_agreement_to_first_sg[m.group(2)]}",
+                updated,
+            )
+            updated = re.sub(
+                r"(?:^|(?<=[\s,]))मैं(?=[\s,])([^.?!।\n]{0,55}?)\s+सुनने के लिए खेद है",
+                r"मुझे\1 सुनकर खेद है",
+                updated,
+            )
+            updated = re.sub(
+                r"(?:^|(?<=[\s,]))मैं(?=[\s,])([^.?!।\n]{0,35}?)\s+खुश\s+हो\s+जाएगा(?=$|[\s.?!।\n,])",
+                r"मुझे\1 खुशी होगी",
+                updated,
             )
             return updated
         return text

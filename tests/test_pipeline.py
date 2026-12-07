@@ -736,3 +736,176 @@ def test_check_romanized_content_preserved_flags_dropped_url_email_or_refid() ->
     )
     assert bad_ref is False
     assert any("missing entity/id" in issue.lower() for issue in ref_issues)
+
+
+def test_multilingual_reply_regression_hindi_marathi_english_and_romanized_tones(
+    detector: LanguageDetector,
+) -> None:
+    def multi_tr(text: str, src: LanguageCode, tgt: LanguageCode) -> str:
+        if src == "hi" and tgt == "en":
+            return "Hello, is your office open today?"
+        if src == "mr" and tgt == "en":
+            if "वेक्स्मी" in text:
+                return "Are you at Waxmy?"
+            return "Can you come to the meeting tomorrow?"
+        if tgt == "hi":
+            if "verify those details" in text:
+                return "पूछताछ के लिए धन्यवाद। मैं विवरणों की पुष्टि करके जल्द ही जवाब दूंगा।"
+            if "wait a little while" in text:
+                return "नमस्ते! पूछने के लिए धन्यवाद। मैं जांच कर आपको जल्द बताऊंगा।"
+            if "check and reply soon" in text:
+                return "कृपया प्रतीक्षा करें; मैं जांच कर जल्द जवाब दूंगा।"
+            return f"HI: {text}"
+        if tgt == "mr":
+            if "arrested" in text.lower():
+                return "तुम्हाला ऑफिसमध्ये अटक करण्यात आली आहे का?"
+            if "could not understand" in text.lower():
+                return "माफ करा, मला तुमचा संदेश नीट समजला नाही. कृपया मराठी, हिंदी किंवा इंग्रजीत लिहा."
+            if "didn't quite" in text.lower() or "could not understand that" in text.lower():
+                return "नमस्कार! मला ते नीट समजले नाही. कृपया मराठी, हिंदी किंवा सोप्या इंग्रजीत पुन्हा लिहा."
+            if "rephrase clearly" in text.lower():
+                return "कृपया मराठी, हिंदी किंवा इंग्रजीत स्पष्ट लिहा."
+            return f"MR: {text}"
+        return text
+
+    translator = FakeTranslator(fn=multi_tr)
+    # 1. Unknown business info in Hindi with real OllamaLLMClient validation catching ungrounded output -> safe Hindi tones.
+    from core.llm import OllamaLLMClient
+
+    real_validating_llm = OllamaLLMClient()
+    bad_hi_json = (
+        '{"intent":"general_inquiry","sentiment":"neutral","urgency":"low",'
+        '"formal_reply":"No, our office is closed today.",'
+        '"friendly_reply":"Sorry, the office is closed today.",'
+        '"short_reply":"Closed today."}'
+    )
+    real_validating_llm._chat = lambda messages: bad_hi_json  # type: ignore[method-assign]
+    pipe_hi = BhashaSetuPipeline(
+        detector=detector,
+        translator=translator,
+        llm_client=real_validating_llm,
+    )
+    out_hi = pipe_hi.analyze_message(
+        message="नमस्ते, क्या आपका ऑफिस आज खुला है?",
+        owner_language="hi",
+        owner_name="",
+        preferred_tone="Friendly",
+        faq_text="",
+    )
+    assert out_hi.detection.language == "hi"
+    assert out_hi.intent == "general_inquiry"
+    assert out_hi.used_llm_fallback is True
+    assert all("closed" not in s.english_text.lower() for s in out_hi.suggestions)
+    assert len({s.owner_text for s in out_hi.suggestions}) == 3
+    assert [s.tone for s in out_hi.suggestions] == ["Formal", "Friendly", "Short"]
+
+    # 2. Hindi grammar post-edit fixes singular subject + plural verb & awkward literal phrasing.
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "मैं आपकी सहायता कर सकते हैं। मैं मदद के लिए खुश हो जाएगा।",
+            "hi",
+        )
+        == "मैं आपकी सहायता कर सकता हूँ। मुझे मदद के लिए खुशी होगी।"
+    )
+
+    # 3. Marathi meetup + English booking/fee + Romanized Marathi abstention all produce 3 distinct tones.
+    spy_llm = SpyLLMClient()
+    pipe_spy = BhashaSetuPipeline(
+        detector=detector,
+        translator=translator,
+        llm_client=spy_llm,  # type: ignore[arg-type]
+    )
+    out_mr = pipe_spy.analyze_message(
+        message="तुम्ही उद्या मीटिंगला येऊ शकाल का?",
+        owner_language="mr",
+        owner_name="",
+        preferred_tone="Friendly",
+        faq_text="",
+    )
+    assert len({s.owner_text for s in out_mr.suggestions}) == 3
+
+    out_en = pipe_spy.analyze_message(
+        message="Hi, can I book an appointment tomorrow at 4 PM and what is the fee?",
+        owner_language="en",
+        owner_name="",
+        preferred_tone="Formal",
+        faq_text="",
+    )
+    assert out_en.owner_language == "en"
+    assert len({s.owner_text for s in out_en.suggestions}) == 3
+
+    out_roman_mr = BhashaSetuPipeline(
+        detector=detector,
+        translator=translator,
+        llm_client=SpyLLMClient(
+            direct_en_result=("Have you been arrested at the office?", True),
+            translit_result=("तुम्ही उद्या वेक्स्मी अहत का?", True),
+        ),  # type: ignore[arg-type]
+    ).analyze_message(
+        message="tumhi udya office madhe aahat ka?",
+        owner_language="mr",
+        owner_name="",
+        preferred_tone="Friendly",
+        faq_text="",
+    )
+    assert out_roman_mr.needs_clarification is True
+    assert len({s.owner_text for s in out_roman_mr.suggestions}) == 3
+    assert len({s.english_text for s in out_roman_mr.suggestions}) == 3
+
+
+def test_hindi_3rd_person_singular_agreement_and_romanized_temporal_abstention(
+    detector: LanguageDetector,
+) -> None:
+    # 1. General Hindi 1st-person agreement fixes 3rd-person singular slips without altering 3rd-person subjects.
+    assert (
+        BhashaSetuPipeline._post_process_output(
+            "मैं परीक्षण की लागत की जाँच करेगा और जल्द बताऊंगा।",
+            "hi",
+        )
+        == "मैं परीक्षण की लागत की जाँच करूंगा और जल्द बताऊंगा।"
+    )
+    assert BhashaSetuPipeline._post_process_output("वह इसकी जाँच करेगा।", "hi") == "वह इसकी जाँच करेगा।"
+
+    # 2. Romanized Marathi hallucination dropping temporal 'udya' abstains instead of serving wrong meaning.
+    def mr_mismatch_tr(text: str, src: LanguageCode, tgt: LanguageCode) -> str:
+        if src == "en" and tgt == "mr":
+            return "शुल्क किती आहे आणि देय केव्हा आहे?"
+        if src == "mr" and tgt == "en":
+            return "How much is the fee and when do you visit the industry?"
+        return text
+
+    pipe_temporal = BhashaSetuPipeline(
+        detector=detector,
+        translator=FakeTranslator(fn=mr_mismatch_tr),
+        llm_client=SpyLLMClient(
+            direct_en_result=("How much are the fees and when is the payment due?", True),
+            translit_result=("फीस किती आहे आणि उद्योग भेट येल क?", True),
+        ),  # type: ignore[arg-type]
+    )
+    out_temporal = pipe_temporal.analyze_message(
+        message="fees kiti aahe ani udya bheta yeil ka?",
+        owner_language="mr",
+        owner_name="",
+        preferred_tone="Friendly",
+        faq_text="",
+    )
+    assert out_temporal.needs_clarification is True
+    assert "payment due" not in out_temporal.english_text.lower()
+
+    # 3. Untranslated Indic token leakage in direct_en ('dukan') also triggers abstention cleanly.
+    pipe_leak = BhashaSetuPipeline(
+        detector=detector,
+        translator=FakeTranslator(fn=mr_mismatch_tr),
+        llm_client=SpyLLMClient(
+            direct_en_result=("Namaste, is dukan maajel hoyos tod?", True),
+            translit_result=("नमसकर , आज दुकन चलू आहे क?", True),
+        ),  # type: ignore[arg-type]
+    )
+    out_leak = pipe_leak.analyze_message(
+        message="namaskar, aaj dukan chalu aahe ka?",
+        owner_language="mr",
+        owner_name="",
+        preferred_tone="Friendly",
+        faq_text="",
+    )
+    assert out_leak.needs_clarification is True

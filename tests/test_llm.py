@@ -439,3 +439,187 @@ def test_translate_romanized_to_english_passes_language_hint_and_handles_unclear
     assert mr_txt == "Will you come tomorrow?"
     assert hi_txt == "I will meet you tomorrow."
     assert len(seen_prompts) == 3
+
+
+def test_unknown_business_info_rejects_fabricated_open_closed_and_hours(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = OllamaLLMClient()
+    hallucinated = json.dumps(
+        {
+            "intent": "general_inquiry",
+            "sentiment": "neutral",
+            "urgency": "low",
+            "formal_reply": "Hello! Our office is closed today.",
+            "friendly_reply": "Hi! Our office is open until 5 PM today.",
+            "short_reply": "Closed today.",
+        }
+    )
+    grounded_retry = json.dumps(
+        {
+            "intent": "general_inquiry",
+            "sentiment": "neutral",
+            "urgency": "low",
+            "formal_reply": (
+                "Thank you for asking. I do not have today's office status right now, "
+                "so please wait while I check and reply shortly."
+            ),
+            "friendly_reply": "Hello! I will check whether the office is open today and let you know soon.",
+            "short_reply": "Please wait; I will confirm today's office status soon.",
+        }
+    )
+    calls = 0
+
+    def fake_chat(messages: list[dict[str, str]]) -> str:
+        nonlocal calls
+        calls += 1
+        return hallucinated if calls == 1 else grounded_retry
+
+    monkeypatch.setattr(client, "_chat", fake_chat)
+
+    res = client.analyze_and_draft(
+        english_message="Hello, is your office open today?",
+        detected_language_name="Hindi",
+        owner_name="",
+        preferred_tone="Friendly",
+        faq_text="",
+    )
+    assert calls == 2
+    assert res.used_fallback is False
+    assert res.intent == "general_inquiry"
+    assert "closed today" not in res.formal_reply.lower()
+    assert "5 pm" not in res.friendly_reply.lower()
+    assert len({res.formal_reply, res.friendly_reply, res.short_reply}) == 3
+
+
+def test_validation_rejects_duplicate_tones_role_reversal_and_repetition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = OllamaLLMClient()
+    bad_payload = json.dumps(
+        {
+            "intent": "thanks",
+            "sentiment": "neutral",
+            "urgency": "low",
+            "formal_reply": "What is the fee for this course?",
+            "friendly_reply": "Please check check check check soon.",
+            "short_reply": "Please check check check check soon.",
+        }
+    )
+    monkeypatch.setattr(client, "_chat", lambda messages: bad_payload)
+
+    res = client.analyze_and_draft(
+        english_message="How much is the fee for this course?",
+        detected_language_name="Hindi",
+        owner_name="Neha",
+        preferred_tone="Friendly",
+        faq_text="",
+    )
+    assert res.used_fallback is True
+    assert res.intent == "general_inquiry"
+    assert "what is the fee" not in res.formal_reply.lower()
+    assert res.formal_reply != res.friendly_reply != res.short_reply
+    assert res.short_reply.endswith("— Neha")
+
+
+def test_known_facts_supports_grounded_office_hours_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    sample_owner_notes: str,
+) -> None:
+    client = OllamaLLMClient()
+    grounded = json.dumps(
+        {
+            "intent": "general_inquiry",
+            "sentiment": "neutral",
+            "urgency": "low",
+            "formal_reply": "Thank you for your inquiry. Our office is open today from 10:00 AM to 7:00 PM.",
+            "friendly_reply": "Hello! Yes, we are open today until 7:00 PM.",
+            "short_reply": "Open today from 10:00 AM to 7:00 PM.",
+        }
+    )
+    monkeypatch.setattr(client, "_chat", lambda messages: grounded)
+
+    res = client.analyze_and_draft(
+        english_message="Hello, is your office open today?",
+        detected_language_name="Hindi",
+        owner_name="",
+        preferred_tone="Friendly",
+        faq_text=sample_owner_notes,
+    )
+    assert res.used_fallback is False
+    assert "10:00 AM" in res.formal_reply
+    assert "7:00 PM" in res.friendly_reply
+    assert len({res.formal_reply, res.friendly_reply, res.short_reply}) == 3
+
+
+def test_validation_accepts_hedged_phrases_and_rejects_closed_contradiction() -> None:
+    from core.llm import _validate_semantic_and_grounding
+
+    hedged = LLMAnalysis(
+        intent="general_inquiry",
+        sentiment="neutral",
+        urgency="low",
+        formal_reply="Thank you for asking. I am not sure whether the office is open today, so I will confirm shortly.",
+        friendly_reply="Hello! Let me find out if the shop is open today and message you soon.",
+        short_reply="Please wait; I will check whether we are open today.",
+    )
+    assert _validate_semantic_and_grounding(hedged, "Hello, is your office open today?", "") == []
+
+    hedged_when = LLMAnalysis(
+        intent="meeting_request",
+        sentiment="neutral",
+        urgency="medium",
+        formal_reply="Thank you for reaching out. Let me check when I am free tomorrow and reply soon.",
+        friendly_reply="Hi! I will check my schedule for tomorrow at 4 PM and let you know.",
+        short_reply="I will check tomorrow's schedule and confirm soon.",
+    )
+    assert _validate_semantic_and_grounding(hedged_when, "Can we meet tomorrow at 4?", "") == []
+
+    contradiction = LLMAnalysis(
+        intent="general_inquiry",
+        sentiment="neutral",
+        urgency="low",
+        formal_reply="Thank you for asking. Yes, our office is open today.",
+        friendly_reply="Hello! Yes, we are open today.",
+        short_reply="Open today.",
+    )
+    issues = _validate_semantic_and_grounding(
+        contradiction,
+        "Hello, is your office open today?",
+        "- [Office Hours] Sunday: Closed",
+    )
+    assert any("open status" in issue for issue in issues)
+
+
+def test_validation_rejects_unverified_scheduling_and_contact_role_reversal() -> None:
+    from core.llm import _validate_semantic_and_grounding
+
+    bad_schedule = LLMAnalysis(
+        intent="meeting_request",
+        sentiment="neutral",
+        urgency="medium",
+        formal_reply="Thank you for asking. I will check the charges and confirm shortly.",
+        friendly_reply="Hello! I will check the charges and schedule your tomorrow's 11 AM appointment.",
+        short_reply="Please wait; checking 11 AM availability.",
+    )
+    sched_issues = _validate_semantic_and_grounding(
+        bad_schedule,
+        "What are your consultation charges and can I schedule for tomorrow at 11 AM?",
+        "",
+    )
+    assert any("appointment" in issue for issue in sched_issues)
+
+    bad_contact_reversal = LLMAnalysis(
+        intent="general_inquiry",
+        sentiment="neutral",
+        urgency="low",
+        formal_reply="I don't have your address and contact number right now. Could you please provide them?",
+        friendly_reply="Hello! Please share your address so I can help.",
+        short_reply="Please share your contact details.",
+    )
+    reversal_issues = _validate_semantic_and_grounding(
+        bad_contact_reversal,
+        "Can I get your new address and contact number?",
+        "",
+    )
+    assert any("reversed roles" in issue for issue in reversal_issues)

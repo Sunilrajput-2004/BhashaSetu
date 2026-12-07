@@ -77,9 +77,9 @@ OLLAMA_TIMEOUT_SECONDS: Final[float] = float(
 )
 OLLAMA_KEEP_ALIVE: Final[str] = os.getenv("BHASHASETU_OLLAMA_KEEP_ALIVE", "30m")
 OLLAMA_NUM_CTX: Final[int] = int(os.getenv("BHASHASETU_OLLAMA_NUM_CTX", "2048"))
-OLLAMA_NUM_PREDICT: Final[int] = int(os.getenv("BHASHASETU_OLLAMA_NUM_PREDICT", "180"))
+OLLAMA_NUM_PREDICT: Final[int] = int(os.getenv("BHASHASETU_OLLAMA_NUM_PREDICT", "260"))
 OLLAMA_TEMPERATURE: Final[float] = float(
-    os.getenv("BHASHASETU_OLLAMA_TEMPERATURE", "0.2")
+    os.getenv("BHASHASETU_OLLAMA_TEMPERATURE", "0.0")
 )
 FAQ_RETRIEVAL_TOP_K: Final[int] = 2
 

@@ -8,6 +8,7 @@ import re
 import unicodedata
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from typing import Any, Final
 
 import httpx
@@ -25,7 +26,7 @@ from config import (
     ToneLabel,
 )
 from core.rag import notes_mention_visit_slots, retrieve_relevant_notes
-from core.schemas import ConversationTurn, LLMAnalysis
+from core.schemas import ConversationTurn, IntentType, LLMAnalysis
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,10 @@ _UNTRANSLATED_INDIC_TOKENS: Final[frozenset[str]] = frozenset(
         "ghyaychi", "ghyaycha", "ghyayche", "sutti", "chhutti", "paus",
         "jevan", "jevanala", "bhetaycha", "yenar", "tumhi", "tumhala",
         "amhi", "kalva", "aahat", "padtoy", "peene", "ghari",
-        "chhatri", "bhava", "banavle",
+        "chhatri", "bhava", "banavle", "dukan", "dukaan", "chalu",
+        "shuru", "kiti", "kuthe", "kasa", "kashi", "kase", "tumcha",
+        "tumchi", "tumche", "mahiti", "mahit", "patta", "kramank",
+        "sampark", "bheta",
     }
 )
 
@@ -93,24 +97,92 @@ _FOLLOWUP_ANAPHORA_TOKENS: Final[frozenset[str]] = frozenset(
 )
 _FOLLOWUP_PHRASES: tuple[str, ...] = ("what about", "how about", "same time", "and tomorrow")
 
-_SYSTEM_PROMPT = """You ARE the recipient replying personally to the sender, NOT an AI assistant. Return ONLY compact single-line JSON:
-{"intent":"greeting|meeting_request|help_request|general_inquiry|complaint|thanks|acknowledgement","sentiment":"positive|neutral|negative","urgency":"low|medium|high","formal_reply":"<formal English, <=25 words, max 2 short sentences>","friendly_reply":"<warm English, <=25 words, max 2 short sentences>","short_reply":"<concise English, <=12 words>"}
+_SYSTEM_PROMPT = """You ARE the recipient replying personally to the sender, NOT an AI assistant.
+Return ONLY a valid single-line JSON object with exact keys: intent, sentiment, urgency, formal_reply, friendly_reply, short_reply.
+Valid intent values: greeting, meeting_request, help_request, general_inquiry, complaint, thanks, acknowledgement.
+Valid sentiment values: positive, neutral, negative.
+Valid urgency values: low, medium, high.
 
-Rules:
-1. CRITICAL: Write ALL replies in ASCII English only (zero Hindi/Marathi/Devanagari script). Always reply in first person ("I"/"my"/"we").
-2. Handle greetings ("greeting" for hello/good morning/how are you), meetings, help, trips, general questions, complaints, and thanks naturally.
-3. Use "Known facts" ONLY when provided. When "No personal notes provided", you do NOT know schedules, addresses, prices, or availability: NEVER say "I am free", "I'll be there", "right away", or "I can't share addresses"—instead say I will check and confirm shortly, or ask one helpful clarifying question. Never invent prices/times or ask for card details/passwords.
-4. For thanks or greetings, reply warmly without unnecessary follow-up questions.
-5. If "tomorrow" is discussed, use the Tomorrow note and say "tomorrow"—never guess another weekday."""
+Strict Rules:
+1. ENGLISH & GRAMMAR: Write formal_reply, friendly_reply, and short_reply strictly in plain, complete ASCII English sentences (every sentence must have an explicit subject like "I", "We", "Please", "You", or "Hello"; zero Hindi/Marathi Devanagari script). NEVER start with subjectless fragments ("Checking now,", "Confirming,", "Will reply", "Glad to help!") or idioms ("on hand", "works for me", "feel free", "get back to you"). Write "I will reply to you" or "I will let you know" instead of "get back to you". Always write as the recipient ("I", "my", "we") addressing the sender ("you", "your").
+2. ROLE & INTENT ACCURACY: "Msg" is written TO you by the sender. Directly answer the sender's actual request or question; never reverse roles:
+   - If the sender asks for YOUR fee, status, timing, or address/contact number, NEVER say you lack "your" details and NEVER ask the sender to provide them. Say you do not have the updated details right here and will check and share them with the sender shortly.
+3. ZERO FABRICATION: Rely ONLY on "Known facts" when provided. When "No personal notes provided", or when "Known facts" does not cover a question:
+   - NEVER claim an office, shop, or service is open or closed today.
+   - NEVER invent timings, hours, fees, prices, discounts, addresses, or dates.
+   - NEVER confirm, book, or promise to schedule bookings/appointments/visits ("I am free", "I will book it", "schedule your appointment", "confirm your appointment"); instead offer to check availability for the requested date/time and reply soon.
+   - If notes say a day is Closed, NEVER claim it is open on that day.
+4. DISTINCT TONES: All three replies MUST be meaningfully different in wording and length:
+   - formal_reply: Polite, respectful complete sentence(s) without contractions (12-26 words).
+   - friendly_reply: Warm, approachable greeting and clear reassurance phrased differently from formal_reply (10-22 words).
+   - short_reply: Brief, complete direct sentence strictly shorter than formal_reply and friendly_reply (5-12 words).
+5. THANKS & GREETINGS: For thanks or greetings, reply warmly using complete sentences ("You are very welcome. It was a pleasure to help you.") without unnecessary follow-up questions.
+6. INTENT CHOICE & TOMORROW NOTE: Questions about office status, timings, fees, or details are "general_inquiry"; scheduling calls/visits/appointments is "meeting_request". When a Tomorrow note is present, say "tomorrow" and never guess another weekday."""
 
 _FEW_SHOT_MESSAGES: tuple[dict[str, str], ...] = (
     {
         "role": "user",
         "content": (
-            "Today is Thursday, 03 Dec 2026. Tomorrow is Friday, 04 Dec 2026.\n"
-            "Tone: Friendly | Sender Lang: Mixed: English + Marathi\n"
+            "Today is Monday, 07 Dec 2026.\n"
+            "Tone: Friendly | Sender Lang: Hindi\n"
             "No personal notes provided.\n"
-            "Msg: Hi, I want to meet tomorrow. Are you free in the evening?"
+            "Msg: Hello, is your office open today?"
+        ),
+    },
+    {
+        "role": "assistant",
+        "content": json.dumps(
+            {
+                "intent": "general_inquiry",
+                "sentiment": "neutral",
+                "urgency": "low",
+                "formal_reply": (
+                    "Thank you for asking. I do not have today's office status right now, "
+                    "so please wait while I check and reply shortly."
+                ),
+                "friendly_reply": (
+                    "Hello! I will check whether the office is open today and let you know soon."
+                ),
+                "short_reply": "Please wait; I will confirm today's office status soon.",
+            },
+            separators=(",", ":"),
+        ),
+    },
+    {
+        "role": "user",
+        "content": (
+            "Today is Thursday, 03 Dec 2026.\n"
+            "Tone: Friendly | Sender Lang: Marathi\n"
+            "Known facts:\n- [Schedule] Weekday morning sessions are open; closed on public holidays\n"
+            "Msg: Hello, are morning sessions open on weekdays?"
+        ),
+    },
+    {
+        "role": "assistant",
+        "content": json.dumps(
+            {
+                "intent": "general_inquiry",
+                "sentiment": "neutral",
+                "urgency": "low",
+                "formal_reply": (
+                    "Thank you for your inquiry. Weekday morning sessions are open, "
+                    "and we remain closed on public holidays."
+                ),
+                "friendly_reply": (
+                    "Hello! Yes, morning sessions are open on weekdays except public holidays."
+                ),
+                "short_reply": "Yes, weekday morning sessions are open.",
+            },
+            separators=(",", ":"),
+        ),
+    },
+    {
+        "role": "user",
+        "content": (
+            "Today is Thursday, 03 Dec 2026. Tomorrow is Friday, 04 Dec 2026.\n"
+            "Tone: Friendly | Sender Lang: English\n"
+            "No personal notes provided.\n"
+            "Msg: How much is the course fee and can I book an appointment tomorrow at 4 PM?"
         ),
     },
     {
@@ -121,37 +193,13 @@ _FEW_SHOT_MESSAGES: tuple[dict[str, str], ...] = (
                 "sentiment": "neutral",
                 "urgency": "medium",
                 "formal_reply": (
-                    "Hello. I will check my schedule for tomorrow evening and confirm shortly. "
-                    "What time works best for you?"
+                    "Thank you for your inquiry. I will check the fee details and tomorrow's "
+                    "4 PM availability before confirming with you shortly."
                 ),
                 "friendly_reply": (
-                    "Hi! Let me check my availability for tomorrow evening and confirm soon. "
-                    "What time did you have in mind?"
+                    "Hello! Please wait while I check the fee and whether tomorrow at 4 PM is available."
                 ),
-                "short_reply": "Let me check tomorrow evening and confirm soon. What time works?",
-            },
-            separators=(",", ":"),
-        ),
-    },
-    {
-        "role": "user",
-        "content": (
-            "Today is Thursday, 03 Dec 2026.\n"
-            "Tone: Friendly | Sender Lang: Hindi\n"
-            "No personal notes provided.\n"
-            "Msg: Can you send me your address?"
-        ),
-    },
-    {
-        "role": "assistant",
-        "content": json.dumps(
-            {
-                "intent": "help_request",
-                "sentiment": "neutral",
-                "urgency": "low",
-                "formal_reply": "Certainly, I will send you my address shortly.",
-                "friendly_reply": "Sure, I will share my address with you in a moment!",
-                "short_reply": "Sure, I will send the address shortly.",
+                "short_reply": "Please wait; I will check the fee and 4 PM availability soon.",
             },
             separators=(",", ":"),
         ),
@@ -185,7 +233,7 @@ def _should_include_history(
         return False
     lowered = english_message.strip().lower()
     words = re.findall(r"[a-z0-9]+", lowered)
-    if len(words) <= 5:
+    if len(words) <= 3:
         return True
     if len(words) <= 9 and (
         any(tok in _FOLLOWUP_ANAPHORA_TOKENS for tok in words)
@@ -220,10 +268,22 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 
 
 def _sanitize_owner_reply(reply: str) -> str:
-    """Enforce owner perspective and strip trailing conversational filler phrases."""
+    """Enforce owner perspective, subject completion, and strip trailing filler phrases."""
     cleaned = _TRAILING_FILLER_RE.sub("", reply.strip()).strip()
     cleaned = re.sub(r"\bYour\s+(shop|store)\b", r"Our \1", cleaned)
     cleaned = re.sub(r"\byour\s+(shop|store)\b", r"our \1", cleaned)
+    cleaned = re.sub(
+        r"^(Checking|Confirming|Verifying|Reviewing)\s+now,\s*will\s+",
+        lambda m: f"I am {m.group(1).lower()} now and will ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"^(Checking|Confirming|Verifying|Reviewing)\s+(?=(?:this|that|the|my|our|today|tomorrow|whether|if|your|[A-Za-z0-9]{2,}))",
+        lambda m: f"I am {m.group(1).lower()} ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     return cleaned or reply.strip()
 
 
@@ -264,23 +324,346 @@ def apply_signature_to_analysis(
     )
 
 
-def build_fallback_analysis(owner_name: str, reason: str) -> LLMAnalysis:
-    """Return a deterministic safe fallback when Ollama is offline or output fails."""
-    base = LLMAnalysis(
-        intent="general_inquiry",
-        sentiment="neutral",
-        urgency="medium",
-        formal_reply=(
+def _infer_fallback_intent(english_message: str) -> IntentType:
+    """Heuristically classify message intent when LLM output falls back."""
+    lowered = english_message.strip().lower()
+    if not lowered:
+        return "general_inquiry"
+    if any(w in lowered for w in ("thank you", "thanks", "grateful", "appreciate")):
+        if "?" not in lowered:
+            return "thanks"
+    if any(w in lowered for w in ("broken", "not working", "not turning on", "error", "issue", "problem", "stopped", "help")):
+        if "complaint" in lowered or "late" in lowered or "delay" in lowered or "stuck" in lowered:
+            return "complaint"
+        return "help_request"
+    if any(w in lowered for w in ("not received", "complaint", "bad ", "damaged", "delay", "stuck")):
+        return "complaint"
+    if any(w in lowered for w in ("meeting", "call", "meet", "reschedule", "appointment", "book", "visit")):
+        return "meeting_request"
+    if any(w in lowered for w in ("good morning", "good evening", "how are you", "hello", "hi", "namaste")) and "?" not in lowered and len(lowered.split()) <= 6:
+        return "greeting"
+    return "general_inquiry"
+
+
+def build_fallback_analysis(
+    owner_name: str,
+    reason: str,
+    english_message: str = "",
+) -> LLMAnalysis:
+    """Return a deterministic, non-fabricating, tone-distinct fallback analysis."""
+    intent = _infer_fallback_intent(english_message)
+    lowered = english_message.strip().lower()
+    urgency = "medium" if intent in ("help_request", "complaint", "meeting_request") else "low"
+    sentiment = "positive" if intent == "thanks" else ("negative" if intent == "complaint" else "neutral")
+
+    is_info_question = "?" in lowered or any(
+        k in lowered
+        for k in (
+            "open", "closed", "timing", "hour", "fee", "price", "cost",
+            "available", "free", "appointment", "book", "when", "how much",
+            "what time", "address", "schedule",
+        )
+    )
+
+    if intent == "thanks":
+        formal = "You are very welcome. It was a pleasure to help you."
+        friendly = "Happy I could help! Please feel free to message me anytime."
+        short = "You are welcome!"
+    elif intent == "greeting":
+        formal = "Hello. Thank you for reaching out today. How may I help you?"
+        friendly = "Hi! Nice to hear from you. How can I help today?"
+        short = "Hello! How can I help today?"
+    elif is_info_question or intent == "meeting_request":
+        formal = (
+            "Thank you for your inquiry. I will verify those details and "
+            "reply to you shortly."
+        )
+        friendly = (
+            "Hello! Thanks for asking. Please wait a moment; I will check "
+            "and update you soon."
+        )
+        short = "Please wait; I will check and reply soon."
+    elif intent in ("help_request", "complaint"):
+        formal = (
+            "Thank you for letting me know about this issue. I have received "
+            "your message and will review it shortly."
+        )
+        friendly = (
+            "Hello! Sorry to hear about this issue. Please wait while I check "
+            "and assist you soon."
+        )
+        short = "I have received this and will check soon."
+    else:
+        formal = (
             "Thank you for your message. I have received your note and will reply shortly."
-        ),
-        friendly_reply=(
-            "Hi! Thanks for writing in. I got your message and will get back to you soon!"
-        ),
-        short_reply="Thanks for your message. I will get back to you soon.",
+        )
+        friendly = (
+            "Hi! Thanks for writing in. I received your message and will reply soon!"
+        )
+        short = "Thanks for your message. I will reply soon."
+
+    base = LLMAnalysis(
+        intent=intent,
+        sentiment=sentiment,
+        urgency=urgency,
+        formal_reply=formal,
+        friendly_reply=friendly,
+        short_reply=short,
         used_fallback=True,
         warning=reason,
     )
     return apply_signature_to_analysis(base, owner_name)
+
+
+_PLACEHOLDER_LEAK_RE = re.compile(
+    r"(?:<formal|<warm|<concise|no\s+personal\s+notes|known\s+facts:|sender\s+lang:|"
+    r"tomorrow\s+note|valid\s+intent\s+values|greeting\|meeting_request)",
+    re.IGNORECASE,
+)
+_BANNED_TOPIC_DRIFT_RE = re.compile(
+    r"\b(?:sun\s+rises|weather\s+forecast|been\s+arrested|as\s+an\s+ai\s+assistant)\b",
+    re.IGNORECASE,
+)
+_REPEAT_WORD_RUN_RE = re.compile(r"\b([a-z]{2,})(?:\s+\1){2,}\b", re.IGNORECASE)
+_TIME_TOKEN_RE = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", re.IGNORECASE)
+_BARE_HOUR_PHRASE_RE = re.compile(r"\b(?:until|till|at|from|by)\s+(\d{1,2})(?::(\d{2}))?\b", re.IGNORECASE)
+_CURRENCY_TOKEN_RE = re.compile(
+    r"(?:₹|rs\.?|inr|\$|€)\s*(\d+(?:,\d+)*(?:\.\d+)?)|\b(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs\.?|inr)\b",
+    re.IGNORECASE,
+)
+_HEDGED_CHECK_CLAUSE_RE = re.compile(
+    r"\b(?:not\s+sure|unsure|uncertain|don'?t\s+know|do\s+not\s+know|"
+    r"check|confirm|verify|see|ask|know|tell\s+you|find\s+out|let\s+you\s+know|"
+    r"looking\s+into)\s+(?:whether|if|when)\b[^.?!]*",
+    re.IGNORECASE,
+)
+_UNHEDGED_OPEN_ASSERTION_RE = re.compile(
+    r"(?:\b(?:our|my|the)?\s*(?:office|shop|store|clinic|school|center|centre|service|we|it|morning\s+sessions?|sessions?)\s+"
+    r"(?:is|are|will\s+be|remain[s]?)\s+(?:currently\s+|now\s+)?open\b|"
+    r"\byes,?\s+(?:our|we|the\s+\w+)\s+(?:is|are)\s+open\b|"
+    r"\b(?:office|shop|store)\s+open\s+(?:today|now|tomorrow)\b)",
+    re.IGNORECASE,
+)
+_UNHEDGED_CLOSED_ASSERTION_RE = re.compile(
+    r"(?:\b(?:our|my|the)?\s*(?:office|shop|store|clinic|school|center|centre|service|we|it|morning\s+sessions?|sessions?)\s+"
+    r"(?:is|are|will\s+be|remain[s]?)\s+(?:currently\s+|now\s+)?(?:closed|shut)\b|"
+    r"\b(?:office|shop|store)\s+closed\s+(?:today|now|tomorrow)\b|"
+    r"\bnot\s+open\s+today\b|\bclosed\s+today\b)",
+    re.IGNORECASE,
+)
+_UNHEDGED_COMMITMENT_RE = re.compile(
+    r"\b(?:i\s+am\s+free|i'?m\s+free|i\s+can\s+come|i\s+will\s+come|i'?ll\s+be\s+there|"
+    r"works\s+for\s+me|i\s+will\s+(?:book|schedule|confirm|arrange|set\s+up)\s+"
+    r"(?:your\s+|an?\s+|the\s+)?(?:[\w']+\s+){0,4}?(?:appointment|meeting|slot|call|visit|session)|"
+    r"(?:and\s+)?(?:book|schedule|confirm)\s+(?:your|for)\s+(?:[\w']+\s+){0,4}?(?:appointment|meeting|slot)|"
+    r"(?:your\s+)?(?:appointment|meeting|booking|slot)\s+(?:is|has\s+been)\s+(?:booked|scheduled|confirmed)|"
+    r"booking\s+your\s+appointment)\b",
+    re.IGNORECASE,
+)
+_ROLE_REVERSAL_QUESTION_RE = re.compile(
+    r"\b(?:what\s+is\s+the\s+(?:fee|price|cost|rate|charge|charges)|"
+    r"how\s+much\s+is\s+the\s+(?:fee|price|cost)|"
+    r"(?:please\s+)?(?:let\s+me\s+know|tell\s+me|share)\s+the\s+(?:fee|price|cost)\b)",
+    re.IGNORECASE,
+)
+_CUSTOMER_ASKS_FEE_RE = re.compile(
+    r"\b(?:how\s+much\s+(?:is|does|will|are)|what\s+is\s+the\s+(?:fee|price|cost|charge|charges|rate)|"
+    r"fee\s+for|fees\s+for|cost\s+of|price\s+of)\b",
+    re.IGNORECASE,
+)
+_CUSTOMER_ASKS_CONTACT_RE = re.compile(
+    r"(?:\b(?:can\s+i\s+get|could\s+i\s+(?:get|have)|what\s+is|share|send|provide)\s+"
+    r"(?:your|the)\s+(?:new\s+|updated\s+)?(?:address|contact\s+number|phone\s+number|number|location|email)\b|"
+    r"\b(?:your|the)\s+(?:new\s+)?(?:address|contact\s+number|phone\s+number)\b[^.?!]*\?)",
+    re.IGNORECASE,
+)
+_ROLE_REVERSAL_CONTACT_RE = re.compile(
+    r"(?:\b(?:don'?t|do\s+not)\s+have\s+your\s+(?:current\s+|new\s+|updated\s+)?(?:address|contact|phone|number)\b|"
+    r"\b(?:could\s+you\s+|please\s+)?(?:provide|share|send|give)\s+(?:me\s+)?(?:your\s+(?:address|contact|phone|number)|them)\b)",
+    re.IGNORECASE,
+)
+_NOTES_HOURS_OR_OPEN_RE = re.compile(
+    r"\b(?:open|available)\b|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b",
+    re.IGNORECASE,
+)
+_NOTES_CLOSED_KEYWORDS_RE = re.compile(
+    r"\b(?:closed|holiday|holidays|unavailable|shut)\b",
+    re.IGNORECASE,
+)
+_WEEKDAYS: tuple[str, ...] = (
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+)
+
+
+def _normalize_reply_for_compare(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _extract_normalized_times(text: str) -> set[str]:
+    found: set[str] = set()
+    for hr, mins, ampm in _TIME_TOKEN_RE.findall(text):
+        m = mins or "00"
+        found.add(f"{int(hr)}:{m}{ampm.lower()}")
+        if m == "00":
+            found.add(f"{int(hr)}{ampm.lower()}")
+    return found
+
+
+def _extract_currency_numbers(text: str) -> set[str]:
+    nums: set[str] = set()
+    for a, b in _CURRENCY_TOKEN_RE.findall(text):
+        raw = (a or b).replace(",", "").strip()
+        if raw:
+            nums.add(raw)
+    return nums
+
+
+def _validate_semantic_and_grounding(
+    analysis: LLMAnalysis,
+    english_message: str,
+    relevant_notes: str,
+) -> list[str]:
+    """Validate script purity, distinctness, relevance, and zero factual fabrication."""
+    issues: list[str] = []
+    replies = [analysis.formal_reply, analysis.friendly_reply, analysis.short_reply]
+    labels = ("formal_reply", "friendly_reply", "short_reply")
+
+    msg_lower = english_message.lower()
+    notes_lower = relevant_notes.lower()
+    has_notes = bool(relevant_notes.strip())
+
+    allowed_times = _extract_normalized_times(f"{english_message}\n{relevant_notes}")
+    explicit_bare_hours = {
+        str(int(hr))
+        for hr in re.findall(r"\bat\s+(\d{1,2})\b", f"{english_message}\n{relevant_notes}", re.IGNORECASE)
+    }
+    raw_nums = re.findall(r"\b\d+(?:\.\d+)?\b", f"{english_message}\n{relevant_notes}".replace(",", ""))
+    allowed_numbers = set(raw_nums)
+    for num_tok in raw_nums:
+        if num_tok.isdigit():
+            allowed_numbers.add(str(int(num_tok)))
+    allowed_currency = _extract_currency_numbers(f"{english_message}\n{relevant_notes}")
+
+    notes_has_open_or_hours = bool(_NOTES_HOURS_OR_OPEN_RE.search(notes_lower))
+    notes_has_closed = bool(_NOTES_CLOSED_KEYWORDS_RE.search(notes_lower))
+    notes_lines = [line.strip().lower() for line in relevant_notes.splitlines() if line.strip()]
+    target_days_in_msg_or_notes = [day for day in _WEEKDAYS if day in msg_lower]
+    contradictory_closed_days = {
+        day
+        for day in _WEEKDAYS
+        if any(
+            day in line and _NOTES_CLOSED_KEYWORDS_RE.search(line) and not _NOTES_HOURS_OR_OPEN_RE.search(line)
+            for line in notes_lines
+        )
+    }
+
+    normalized_bodies: list[str] = []
+    for label, reply in zip(labels, replies, strict=True):
+        if _DEVANAGARI_RE.search(reply):
+            issues.append(f"{label} must be ASCII English without Devanagari script")
+        if not _LATIN_ALPHA_RE.search(reply):
+            issues.append(f"{label} contains no English words")
+        if re.match(r"^(?:checking|confirming|verifying|reviewing)\b", reply.strip(), re.IGNORECASE):
+            issues.append(f"{label} starts with a subjectless fragment; use complete 'I will...' sentence")
+        if _PLACEHOLDER_LEAK_RE.search(reply):
+            issues.append(f"{label} leaked template or prompt instruction text")
+        if _BANNED_TOPIC_DRIFT_RE.search(reply) and not _BANNED_TOPIC_DRIFT_RE.search(english_message):
+            issues.append(f"{label} drifted to unrelated hallucinated content")
+
+        words = re.findall(r"[a-z0-9']+", reply.lower())
+        if _REPEAT_WORD_RUN_RE.search(reply):
+            issues.append(f"{label} has degenerate repeated words")
+        elif len(words) >= 8 and (len(set(words)) / len(words)) < 0.45:
+            issues.append(f"{label} has overly repetitive phrasing")
+
+        normalized_bodies.append(_normalize_reply_for_compare(reply))
+
+        # Check for invented clock times or currency amounts absent from message and notes.
+        for hr, mins, ampm in _TIME_TOKEN_RE.findall(reply):
+            hr_int = int(hr)
+            m = mins or "00"
+            norm_t = f"{hr_int}:{m}{ampm.lower()}"
+            alt_t = f"{hr_int}{ampm.lower()}" if m == "00" else norm_t
+            opp = "pm" if ampm.lower() == "am" else "am"
+            opp_t = f"{hr_int}:{m}{opp}"
+            opp_alt = f"{hr_int}{opp}" if m == "00" else opp_t
+            in_explicit_times = norm_t in allowed_times or alt_t in allowed_times
+            in_bare_hr = (
+                m == "00"
+                and str(hr_int) in explicit_bare_hours
+                and opp_t not in allowed_times
+                and opp_alt not in allowed_times
+            )
+            if not (in_explicit_times or in_bare_hr):
+                issues.append(f"{label} invented unverified time(s): {alt_t}")
+        for hr, _mins in _BARE_HOUR_PHRASE_RE.findall(reply):
+            if str(int(hr)) not in allowed_numbers:
+                issues.append(f"{label} invented unverified hour '{hr}'")
+        reply_currency = _extract_currency_numbers(reply)
+        ungrounded_curr = reply_currency - allowed_currency - allowed_numbers
+        if ungrounded_curr:
+            issues.append(
+                f"{label} invented unverified amount(s): {', '.join(sorted(ungrounded_curr))}"
+            )
+
+        # Check open/closed assertions against notes existence & polarity.
+        unhedged = _HEDGED_CHECK_CLAUSE_RE.sub("", reply)
+        claims_open = bool(_UNHEDGED_OPEN_ASSERTION_RE.search(unhedged))
+        claims_closed = bool(_UNHEDGED_CLOSED_ASSERTION_RE.search(unhedged))
+        if claims_open:
+            if not has_notes or not notes_has_open_or_hours:
+                issues.append(f"{label} asserted open status without supporting owner notes")
+            elif target_days_in_msg_or_notes and any(d in contradictory_closed_days for d in target_days_in_msg_or_notes):
+                issues.append(f"{label} claimed open on a day marked Closed in owner notes")
+            elif any(d in contradictory_closed_days for d in _WEEKDAYS if d in reply.lower()):
+                issues.append(f"{label} claimed open on a day marked Closed in owner notes")
+        if claims_closed:
+            if not has_notes or not notes_has_closed:
+                issues.append(f"{label} asserted closed status without supporting owner notes")
+
+        # When no personal notes exist, do not fabricate unconditional commitments/bookings.
+        if not has_notes and _UNHEDGED_COMMITMENT_RE.search(unhedged):
+            issues.append(f"{label} confirmed availability/appointment without owner notes")
+
+        # Catch reversed role when customer asked for fee/price/cost or owner's contact/address.
+        if _CUSTOMER_ASKS_FEE_RE.search(msg_lower) and _ROLE_REVERSAL_QUESTION_RE.search(reply):
+            issues.append(f"{label} reversed roles by asking the sender for the fee/price")
+        if (
+            _CUSTOMER_ASKS_CONTACT_RE.search(msg_lower)
+            and _ROLE_REVERSAL_CONTACT_RE.search(reply)
+            and "within 3 km" not in notes_lower
+            and "pincode" not in notes_lower
+        ):
+            issues.append(f"{label} reversed roles by asking the sender for contact/address details")
+
+    # Distinctness across the three tones.
+    if (
+        normalized_bodies[0] == normalized_bodies[1]
+        or normalized_bodies[1] == normalized_bodies[2]
+        or normalized_bodies[0] == normalized_bodies[2]
+    ):
+        issues.append("formal_reply, friendly_reply, and short_reply must not be identical")
+    else:
+        for i, j in ((0, 1), (1, 2), (0, 2)):
+            if SequenceMatcher(None, normalized_bodies[i], normalized_bodies[j]).ratio() >= 0.92:
+                issues.append(f"{labels[i]} and {labels[j]} are too similar and must differ clearly")
+                break
+
+    if english_message.strip():
+        short_len = len(re.findall(r"\w+", analysis.short_reply))
+        formal_len = len(re.findall(r"\w+", analysis.formal_reply))
+        friendly_len = len(re.findall(r"\w+", analysis.friendly_reply))
+        if short_len > 14 and short_len > max(formal_len, friendly_len):
+            issues.append("short_reply should be concisely shorter than formal/friendly replies")
+
+        if (
+            "?" in english_message
+            and analysis.intent in ("thanks", "acknowledgement")
+            and not any(w in msg_lower for w in ("thank you", "thanks"))
+        ):
+            issues.append(f"intent '{analysis.intent}' mismatches an inquisitive question")
+
+    return issues
 
 
 class OllamaLLMClient:
@@ -514,12 +897,18 @@ class OllamaLLMClient:
         history: Sequence[ConversationTurn] = (),
     ) -> LLMAnalysis:
         """Analyze message intent/sentiment/urgency and draft 3 English replies."""
+        relevant_notes = retrieve_relevant_notes(
+            faq_text,
+            english_message,
+            top_k=FAQ_RETRIEVAL_TOP_K,
+        )
         user_prompt = self._build_user_prompt(
             english_message=english_message,
             detected_language_name=detected_language_name,
             preferred_tone=preferred_tone,
             faq_text=faq_text,
             history=history,
+            precomputed_notes=relevant_notes,
         )
         messages = [
             {"role": "system", "content": _SYSTEM_PROMPT},
@@ -537,35 +926,50 @@ class OllamaLLMClient:
                     f"Ollama ({self.model_name}) is unavailable at {self.base_url}; "
                     "using safe fallback reply templates."
                 ),
+                english_message=english_message,
             )
 
         try:
-            return self._parse_and_validate(raw_reply, owner_name)
+            return self._parse_and_validate(
+                raw_reply,
+                owner_name,
+                english_message=english_message,
+                relevant_notes=relevant_notes,
+            )
         except (ValueError, json.JSONDecodeError, ValidationError) as first_err:
-            logger.warning("LLM JSON validation failed (%s); retrying once.", first_err)
+            logger.warning("LLM output validation failed (%s); retrying once.", first_err)
             repair_messages = [
                 *messages,
                 {"role": "assistant", "content": raw_reply},
                 {
                     "role": "user",
                     "content": (
-                        f"Your response failed JSON schema validation: {first_err}. "
-                        "Return ONLY a valid JSON object with keys: intent, sentiment, "
-                        "urgency, formal_reply, friendly_reply, short_reply."
+                        f"Your response failed validation: {first_err}. "
+                        "Fix all issues: return ONLY valid JSON with keys intent, sentiment, urgency, "
+                        "formal_reply, friendly_reply, short_reply in plain complete ASCII English. "
+                        "Use ONLY Known facts; if info is missing, politely ask the sender to wait "
+                        "while I check and confirm shortly, never invent open/closed status, hours, "
+                        "or prices, and make all three tones meaningfully distinct."
                     ),
                 },
             ]
             try:
                 retry_reply = self._chat(repair_messages)
-                return self._parse_and_validate(retry_reply, owner_name)
+                return self._parse_and_validate(
+                    retry_reply,
+                    owner_name,
+                    english_message=english_message,
+                    relevant_notes=relevant_notes,
+                )
             except Exception as second_err:
-                logger.error("LLM JSON retry failed (%s); using fallback.", second_err)
+                logger.error("LLM output retry failed (%s); using fallback.", second_err)
                 return build_fallback_analysis(
                     owner_name=owner_name,
                     reason=(
-                        "LLM output failed strict JSON validation after retry; "
-                        "showing safe fallback templates."
+                        "LLM output failed strict validation after retry; "
+                        "showing safe non-fabricating fallback templates."
                     ),
+                    english_message=english_message,
                 )
 
     def _build_user_prompt(
@@ -575,11 +979,16 @@ class OllamaLLMClient:
         preferred_tone: ToneLabel,
         faq_text: str,
         history: Sequence[ConversationTurn],
+        precomputed_notes: str | None = None,
     ) -> str:
-        relevant_notes = retrieve_relevant_notes(
-            faq_text,
-            english_message,
-            top_k=FAQ_RETRIEVAL_TOP_K,
+        relevant_notes = (
+            precomputed_notes
+            if precomputed_notes is not None
+            else retrieve_relevant_notes(
+                faq_text,
+                english_message,
+                top_k=FAQ_RETRIEVAL_TOP_K,
+            )
         )
         parts = [
             _build_date_context(english_message),
@@ -633,18 +1042,29 @@ class OllamaLLMClient:
             raise RuntimeError("Empty content returned by Ollama /api/chat.")
         return content
 
-    def _parse_and_validate(self, raw_text: str, owner_name: str) -> LLMAnalysis:
+    def _parse_and_validate(
+        self,
+        raw_text: str,
+        owner_name: str,
+        english_message: str = "",
+        relevant_notes: str = "",
+    ) -> LLMAnalysis:
         payload = extract_json_object(raw_text)
-        analysis = LLMAnalysis.model_validate(payload)
-        for reply_field in (
-            analysis.formal_reply,
-            analysis.friendly_reply,
-            analysis.short_reply,
-        ):
-            if _DEVANAGARI_RE.search(reply_field):
-                raise ValueError(
-                    "Reply fields must be written strictly in English (ASCII), not Devanagari."
-                )
+        raw_analysis = LLMAnalysis.model_validate(payload)
+        analysis = raw_analysis.model_copy(
+            update={
+                "formal_reply": _sanitize_owner_reply(raw_analysis.formal_reply),
+                "friendly_reply": _sanitize_owner_reply(raw_analysis.friendly_reply),
+                "short_reply": _sanitize_owner_reply(raw_analysis.short_reply),
+            }
+        )
+        semantic_issues = _validate_semantic_and_grounding(
+            analysis,
+            english_message=english_message,
+            relevant_notes=relevant_notes,
+        )
+        if semantic_issues:
+            raise ValueError("; ".join(semantic_issues))
         return apply_signature_to_analysis(analysis, owner_name)
 
     def _get_client(self) -> _ClientContext:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -41,6 +42,42 @@ logger = logging.getLogger(__name__)
 
 _NLLB_SUB_BATCH_SIZE = 4
 _MAX_TRUNCATION_RETRY_DEPTH = 2
+_INDIC_CLOCK_PLACEHOLDER_RE = re.compile(
+    r"\bXZ(\d+)Q(?=\s+(?:बजे|वाजता)(?=$|\s|[.,!?;:\u0964]))",
+    re.IGNORECASE,
+)
+_DEVANAGARI_TO_ASCII_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+
+def _release_indic_clock_placeholders(
+    prepared: PreparedTranslationInput,
+    source_lang: LanguageCode,
+    target_lang: LanguageCode,
+) -> tuple[PreparedTranslationInput, list[tuple[str, str]]]:
+    """Keep 1-2 digit clock hours before 'बजे'/'वाजता' unmasked so NLLB does not invent 07:00."""
+    if source_lang not in ("hi", "mr") or not prepared.tokens:
+        return prepared, []
+
+    tokens = dict(prepared.tokens)
+    released: list[tuple[str, str]] = []
+
+    def repl(match: re.Match[str]) -> str:
+        tid = int(match.group(1))
+        raw_val = tokens.get(tid)
+        if raw_val is None:
+            return match.group(0)
+        ascii_val = raw_val.strip().translate(_DEVANAGARI_TO_ASCII_DIGITS)
+        if ascii_val.isdigit() and 1 <= int(ascii_val) <= 24:
+            tokens.pop(tid, None)
+            display_val = str(int(ascii_val)) if target_lang == "en" else raw_val.strip()
+            released.append((raw_val.strip(), str(int(ascii_val))))
+            return display_val
+        return match.group(0)
+
+    updated_text = _INDIC_CLOCK_PLACEHOLDER_RE.sub(repl, prepared.text)
+    if not released:
+        return prepared, []
+    return PreparedTranslationInput(text=updated_text, tokens=tokens), released
 
 
 class TranslationError(RuntimeError):
@@ -163,6 +200,7 @@ class NLLBTranslator(BaseTranslator):
 
         prepared_items: list[PreparedTranslationInput | None] = []
         plan_groups: list[list[LinePlan]] = []
+        released_hours_list: list[list[tuple[str, str]]] = []
         flat_chunks: list[str] = []
         group_counts: list[int] = []
 
@@ -170,10 +208,16 @@ class NLLBTranslator(BaseTranslator):
             if not raw_text.strip():
                 prepared_items.append(None)
                 plan_groups.append([])
+                released_hours_list.append([])
                 group_counts.append(0)
                 continue
 
             prepared = mask_and_normalize(raw_text, source_lang=source_lang)
+            prepared, released_hours = _release_indic_clock_placeholders(
+                prepared,
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
             plans = split_into_chunks(
                 prepared.text,
                 max_tokens=max_tokens,
@@ -182,6 +226,7 @@ class NLLBTranslator(BaseTranslator):
             item_chunks = [chunk for plan in plans for chunk in plan.chunks]
             prepared_items.append(prepared)
             plan_groups.append(plans)
+            released_hours_list.append(released_hours)
             group_counts.append(len(item_chunks))
             flat_chunks.extend(item_chunks)
 
@@ -198,8 +243,8 @@ class NLLBTranslator(BaseTranslator):
 
         outputs: list[str] = []
         cursor = 0
-        for raw_text, prepared, plans, count in zip(
-            items, prepared_items, plan_groups, group_counts, strict=True
+        for raw_text, prepared, plans, released_hours, count in zip(
+            items, prepared_items, plan_groups, released_hours_list, group_counts, strict=True
         ):
             if prepared is None or count == 0:
                 outputs.append(raw_text)
@@ -232,6 +277,11 @@ class NLLBTranslator(BaseTranslator):
                     missing_ids=missing_ids,
                     target_lang=target_lang,
                 )
+            for raw_hr, ascii_hr in released_hours:
+                restored_ascii = restored.translate(_DEVANAGARI_TO_ASCII_DIGITS)
+                if not re.search(rf"\b{re.escape(ascii_hr)}\b", restored_ascii):
+                    fallback_hr = ascii_hr if target_lang == "en" else raw_hr
+                    restored = f"{restored.rstrip()} ({fallback_hr})"
             outputs.append(restored)
 
         return outputs
